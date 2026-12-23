@@ -359,6 +359,20 @@ impl<'a> Analyzer<'a> {
                             .range_index_scans
                             .saturating_add(1);
                     }
+                    exec::ExecNodeAccessPlan::OrderedRange {
+                        iteration, scope, ..
+                    } => {
+                        self.statistics.node_accesses.reverse_range_index_scans +=
+                            usize::from(*iteration == crate::ir::RangeScanIteration::Reverse);
+                        self.statistics.node_accesses.range_index_scans = self
+                            .statistics
+                            .node_accesses
+                            .range_index_scans
+                            .saturating_add(1);
+                        if let exec::ExecNodeOrderedRangeScope::Set(set) = scope {
+                            self.analyze_node_secondary_set(set);
+                        }
+                    }
                     exec::ExecNodeAccessPlan::SecondarySet { set }
                     | exec::ExecNodeAccessPlan::Substring {
                         scope: exec::ExecNodeSubstringScope::Set(set),
@@ -448,6 +462,20 @@ impl<'a> Analyzer<'a> {
                             .edge_accesses
                             .range_index_scans
                             .saturating_add(1);
+                    }
+                    exec::ExecEdgeAccessPlan::OrderedRange {
+                        iteration, scope, ..
+                    } => {
+                        self.statistics.edge_accesses.reverse_range_index_scans +=
+                            usize::from(*iteration == crate::ir::RangeScanIteration::Reverse);
+                        self.statistics.edge_accesses.range_index_scans = self
+                            .statistics
+                            .edge_accesses
+                            .range_index_scans
+                            .saturating_add(1);
+                        if let exec::ExecEdgeOrderedRangeScope::Set(set) = scope {
+                            self.analyze_edge_secondary_set(set);
+                        }
                     }
                     exec::ExecEdgeAccessPlan::SecondarySet { set }
                     | exec::ExecEdgeAccessPlan::Substring {
@@ -1284,6 +1312,7 @@ fn unbounded_access_scope(access: &exec::ExecAccessPlan) -> Option<AccessScope> 
             | exec::ExecNodeAccessPlan::DynamicEquality { .. }
             | exec::ExecNodeAccessPlan::DynamicMembership { .. }
             | exec::ExecNodeAccessPlan::RangeIndex { .. }
+            | exec::ExecNodeAccessPlan::OrderedRange { .. }
             | exec::ExecNodeAccessPlan::SecondarySet { .. }
             | exec::ExecNodeAccessPlan::Substring { .. }
             | exec::ExecNodeAccessPlan::VectorSearch { .. }
@@ -1300,6 +1329,7 @@ fn unbounded_access_scope(access: &exec::ExecAccessPlan) -> Option<AccessScope> 
             | exec::ExecEdgeAccessPlan::DynamicEquality { .. }
             | exec::ExecEdgeAccessPlan::DynamicMembership { .. }
             | exec::ExecEdgeAccessPlan::RangeIndex { .. }
+            | exec::ExecEdgeAccessPlan::OrderedRange { .. }
             | exec::ExecEdgeAccessPlan::SecondarySet { .. }
             | exec::ExecEdgeAccessPlan::Substring { .. }
             | exec::ExecEdgeAccessPlan::VectorSearch { .. }
@@ -1340,6 +1370,7 @@ fn scope_for_access(access: &exec::ExecAccessPlan) -> Option<AccessScope> {
             | exec::ExecNodeAccessPlan::DynamicEquality { .. }
             | exec::ExecNodeAccessPlan::DynamicMembership { .. }
             | exec::ExecNodeAccessPlan::RangeIndex { .. }
+            | exec::ExecNodeAccessPlan::OrderedRange { .. }
             | exec::ExecNodeAccessPlan::SecondarySet { .. }
             | exec::ExecNodeAccessPlan::Substring { .. },
         ) => Some(AccessScope {
@@ -1355,6 +1386,7 @@ fn scope_for_access(access: &exec::ExecAccessPlan) -> Option<AccessScope> {
             | exec::ExecEdgeAccessPlan::DynamicEquality { .. }
             | exec::ExecEdgeAccessPlan::DynamicMembership { .. }
             | exec::ExecEdgeAccessPlan::RangeIndex { .. }
+            | exec::ExecEdgeAccessPlan::OrderedRange { .. }
             | exec::ExecEdgeAccessPlan::SecondarySet { .. }
             | exec::ExecEdgeAccessPlan::Substring { .. },
         ) => Some(AccessScope {
@@ -1394,7 +1426,8 @@ fn node_access_label(access: &exec::ExecAccessPlan) -> Option<&ir::NonEmptyStrin
         },
         exec::ExecNodeAccessPlan::DynamicEquality { key, .. }
         | exec::ExecNodeAccessPlan::DynamicMembership { key, .. } => Some(&key.label),
-        exec::ExecNodeAccessPlan::RangeIndex { key, .. } => Some(&key.label),
+        exec::ExecNodeAccessPlan::RangeIndex { key, .. }
+        | exec::ExecNodeAccessPlan::OrderedRange { key, .. } => Some(&key.label),
         exec::ExecNodeAccessPlan::SecondarySet { set }
         | exec::ExecNodeAccessPlan::Substring {
             scope: exec::ExecNodeSubstringScope::Set(set),
@@ -1428,7 +1461,8 @@ fn edge_access_label(access: &exec::ExecAccessPlan) -> Option<&ir::NonEmptyStrin
         },
         exec::ExecEdgeAccessPlan::DynamicEquality { key, .. }
         | exec::ExecEdgeAccessPlan::DynamicMembership { key, .. } => Some(&key.label),
-        exec::ExecEdgeAccessPlan::RangeIndex { key, .. } => Some(&key.label),
+        exec::ExecEdgeAccessPlan::RangeIndex { key, .. }
+        | exec::ExecEdgeAccessPlan::OrderedRange { key, .. } => Some(&key.label),
         exec::ExecEdgeAccessPlan::SecondarySet { set }
         | exec::ExecEdgeAccessPlan::Substring {
             scope: exec::ExecEdgeSubstringScope::Set(set),
