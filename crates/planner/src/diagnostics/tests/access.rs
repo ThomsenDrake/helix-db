@@ -1,10 +1,11 @@
 use super::support::{name, plan, plan_batch};
 use crate::{catalog, context, diagnostics, properties};
 use helix_ast::batch::read_batch;
-use helix_ast::expr::Predicate;
+use helix_ast::expr::{Expr, Predicate};
 use helix_ast::hybrid::{HybridTextArm, HybridVectorArm, RrfK};
+use helix_ast::index::RangeIndexDirection;
 use helix_ast::query::QueryValue;
-use helix_ast::traversal::g;
+use helix_ast::traversal::{g, Order};
 use helix_ast::value::{PropertyInput, PropertyValue};
 
 fn ctx_with_indexes(indexes: catalog::IndexCatalogSnapshot) -> context::PlannerContext {
@@ -761,4 +762,162 @@ fn point_id_filters_report_point_lookup_including_multi_batch_concat_and_counts(
             residual_properties: diagnostics::PredicatePropertySet::default(),
         }]
     );
+}
+
+#[test]
+fn ordered_range_reports_range_index_and_index_intersection_diagnostics() {
+    let indexes = catalog::IndexCatalogSnapshot::default()
+        .with_node_eq(catalog::ScopedPropertyKey::try_new("Event", "tenant").unwrap())
+        .with_node_range(
+            catalog::ScopedPropertyDirectionKey::try_new(
+                "Event",
+                "created_at",
+                RangeIndexDirection::Asc,
+            )
+            .unwrap(),
+        )
+        .with_edge_range(
+            catalog::ScopedPropertyDirectionKey::try_new(
+                "CALLED",
+                "created_at",
+                RangeIndexDirection::Asc,
+            )
+            .unwrap(),
+        );
+    let ctx = context::PlannerContext {
+        indexes,
+        stats: context::StatsSnapshot::default()
+            .with_node_label_cardinality(name("Event"), 100_000)
+            .with_node_eq_cardinality(
+                catalog::ScopedPropertyKey::try_new("Event", "tenant").unwrap(),
+                20_000,
+            )
+            .with_edge_label_cardinality(name("CALLED"), 100_000),
+        ..context::PlannerContext::default()
+    };
+
+    let unfiltered_node = plan(
+        g().n_with_label("Event")
+            .order_by("created_at", Order::Desc)
+            .limit(10usize),
+        &ctx,
+    );
+    assert_eq!(unfiltered_node.diagnostics().statistics.explicit_sorts, 0);
+    assert_eq!(
+        unfiltered_node.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Node,
+            label: Some(name("Event")),
+            strategy: diagnostics::AccessStrategy::RangeIndex,
+            bounded: true,
+            indexes: vec![diagnostics::SelectedIndex::Range {
+                property: name("created_at"),
+            }],
+            residual_predicates: Vec::new(),
+            residual_properties: diagnostics::PredicatePropertySet::default(),
+        }]
+    );
+
+    let unfiltered_edge = plan(
+        g().e_with_label("CALLED")
+            .order_by("created_at", Order::Asc)
+            .limit(5usize),
+        &ctx,
+    );
+    assert_eq!(unfiltered_edge.diagnostics().statistics.explicit_sorts, 0);
+    assert_eq!(
+        unfiltered_edge.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Edge,
+            label: Some(name("CALLED")),
+            strategy: diagnostics::AccessStrategy::RangeIndex,
+            bounded: true,
+            indexes: vec![diagnostics::SelectedIndex::Range {
+                property: name("created_at"),
+            }],
+            residual_predicates: Vec::new(),
+            residual_properties: diagnostics::PredicatePropertySet::default(),
+        }]
+    );
+
+    let scoped_node = plan(
+        g().n_with_label_where("Event", Predicate::eq("tenant", "tenant-a"))
+            .order_by("created_at", Order::Desc)
+            .limit(10usize),
+        &ctx,
+    );
+    assert_eq!(scoped_node.diagnostics().statistics.explicit_sorts, 0);
+    assert_eq!(
+        scoped_node.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Node,
+            label: Some(name("Event")),
+            strategy: diagnostics::AccessStrategy::IndexIntersection,
+            bounded: true,
+            indexes: vec![
+                diagnostics::SelectedIndex::Equality {
+                    property: name("tenant"),
+                    unique: false,
+                },
+                diagnostics::SelectedIndex::Range {
+                    property: name("created_at"),
+                },
+            ],
+            residual_predicates: Vec::new(),
+            residual_properties: diagnostics::PredicatePropertySet::default(),
+        }]
+    );
+}
+
+#[test]
+fn parameterized_tenant_text_search_reports_index_wide_text_search_without_leaking_values() {
+    let indexes = catalog::IndexCatalogSnapshot::default()
+        .with_node_eq(catalog::ScopedPropertyKey::try_new("TDoc", "tenant").unwrap())
+        .with_text(
+            catalog::SearchIndexKey::try_new(catalog::ElementKind::Node, "TDoc", "body").unwrap(),
+            catalog::SearchIndexScope::Tenant {
+                property: name("tenant"),
+            },
+        );
+    let ctx = context::PlannerContext {
+        indexes,
+        params: context::ParamBindings::default()
+            .with_value(name("secret_tenant_param"), "acme-secret-tenant")
+            .into(),
+        ..context::PlannerContext::default()
+    };
+
+    let planned = plan(
+        g().n_with_label_where(
+            "TDoc",
+            Predicate::eq("tenant", Expr::param("secret_tenant_param")),
+        )
+        .text_search_with(
+            "TDoc",
+            "body",
+            "secret query terms".to_owned(),
+            10usize,
+            Some(PropertyInput::param("secret_tenant_param")),
+        ),
+        &ctx,
+    );
+
+    assert_eq!(
+        planned.diagnostics().accesses,
+        vec![diagnostics::AccessDiagnostic {
+            element: catalog::ElementKind::Node,
+            label: Some(name("TDoc")),
+            strategy: diagnostics::AccessStrategy::TextSearch,
+            bounded: false,
+            indexes: vec![diagnostics::SelectedIndex::Text {
+                property: name("body"),
+            }],
+            residual_predicates: Vec::new(),
+            residual_properties: diagnostics::PredicatePropertySet::default(),
+        }]
+    );
+    let encoded = serde_json::to_string(planned.diagnostics()).unwrap();
+    assert!(!encoded.contains("secret_tenant_param"));
+    assert!(!encoded.contains("acme-secret-tenant"));
+    assert!(!encoded.contains("secret query terms"));
 }

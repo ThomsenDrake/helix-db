@@ -442,6 +442,29 @@ fn from_node_access(plan: &exec::ExecNodeAccessPlan, bounded: bool) -> AccessSit
             });
             site
         }
+        exec::ExecNodeAccessPlan::OrderedRange { key, scope, .. } => match scope {
+            exec::ExecNodeOrderedRangeScope::Label(_) => {
+                let mut site = AccessSite::new(
+                    catalog::ElementKind::Node,
+                    Some(key.label.clone()),
+                    AccessStrategy::RangeIndex,
+                    bounded,
+                );
+                site.indexes.insert(SelectedIndex::Range {
+                    property: key.property.clone(),
+                });
+                site
+            }
+            exec::ExecNodeOrderedRangeScope::Set(set) => {
+                let mut site = from_node_secondary_set(set, bounded);
+                site.label = Some(key.label.clone());
+                site.strategy = AccessStrategy::IndexIntersection;
+                site.indexes.insert(SelectedIndex::Range {
+                    property: key.property.clone(),
+                });
+                site
+            }
+        },
         exec::ExecNodeAccessPlan::SecondarySet { set } => from_node_secondary_set(set, bounded),
         exec::ExecNodeAccessPlan::Substring {
             scope,
@@ -559,6 +582,29 @@ fn from_edge_access(plan: &exec::ExecEdgeAccessPlan, bounded: bool) -> AccessSit
             });
             site
         }
+        exec::ExecEdgeAccessPlan::OrderedRange { key, scope, .. } => match scope {
+            exec::ExecEdgeOrderedRangeScope::Label(_) => {
+                let mut site = AccessSite::new(
+                    catalog::ElementKind::Edge,
+                    Some(key.label.clone()),
+                    AccessStrategy::RangeIndex,
+                    bounded,
+                );
+                site.indexes.insert(SelectedIndex::Range {
+                    property: key.property.clone(),
+                });
+                site
+            }
+            exec::ExecEdgeOrderedRangeScope::Set(set) => {
+                let mut site = from_edge_secondary_set(set, bounded);
+                site.label = Some(key.label.clone());
+                site.strategy = AccessStrategy::IndexIntersection;
+                site.indexes.insert(SelectedIndex::Range {
+                    property: key.property.clone(),
+                });
+                site
+            }
+        },
         exec::ExecEdgeAccessPlan::SecondarySet { set } => from_edge_secondary_set(set, bounded),
         exec::ExecEdgeAccessPlan::Substring {
             scope,
