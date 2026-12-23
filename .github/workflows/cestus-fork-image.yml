@@ -1,0 +1,80 @@
+name: Cestus fork image
+
+on:
+  push:
+    branches:
+      - vibe/helix-fork-combined-build-0a895c
+      - cestus-deploy
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cestus-fork-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    name: Build and push linux/amd64 fork image
+    if: github.repository == 'ThomsenDrake/helix-db'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      IMAGE_REPO: ghcr.io/thomsendrake/helix-db
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Compute short commit SHA
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA::8}"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push helix-server image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          build-args: |
+            HELIX_BUILD_COMMIT=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/ThomsenDrake/helix-db
+            org.opencontainers.image.revision=${{ github.sha }}
+          tags: |
+            ${{ env.IMAGE_REPO }}:cestus-deploy
+            ${{ env.IMAGE_REPO }}:sha-${{ steps.meta.outputs.short_sha }}
+          cache-from: type=gha,scope=cestus-fork-image-amd64
+          cache-to: type=gha,mode=max,scope=cestus-fork-image-amd64
+
+      - name: Report pinned image digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest="${{ steps.build.outputs.digest }}"
+          pinned="${IMAGE_REPO}@${digest}"
+          echo "Published ${IMAGE_REPO}:cestus-deploy"
+          echo "Published ${IMAGE_REPO}:sha-${{ steps.meta.outputs.short_sha }}"
+          echo "Pinned digest: ${pinned}"
+          {
+            echo "## Cestus fork image published"
+            echo "- \`${IMAGE_REPO}:cestus-deploy\`"
+            echo "- \`${IMAGE_REPO}:sha-${{ steps.meta.outputs.short_sha }}\`"
+            echo "- \`${pinned}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
