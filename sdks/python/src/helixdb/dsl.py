@@ -648,6 +648,17 @@ VectorDistanceMetric.Euclidean = VectorDistanceMetric.EUCLIDEAN  # type: ignore[
 VectorDistanceMetric.Manhattan = VectorDistanceMetric.MANHATTAN  # type: ignore[attr-defined]
 
 
+class TextAnalyzerKind(str, Enum):
+    STANDARD = "standard"
+    STANDARD_STEM_EN = "standard_stem_en"
+    WHITESPACE_LOWERCASE = "whitespace_lowercase"
+
+
+TextAnalyzerKind.Standard = TextAnalyzerKind.STANDARD  # type: ignore[attr-defined]
+TextAnalyzerKind.StandardStemEn = TextAnalyzerKind.STANDARD_STEM_EN  # type: ignore[attr-defined]
+TextAnalyzerKind.WhitespaceLowercase = TextAnalyzerKind.WHITESPACE_LOWERCASE  # type: ignore[attr-defined]
+
+
 class EmitBehavior(str, Enum):
     NONE = "none"
     BEFORE = "before"
@@ -858,6 +869,89 @@ class GrepPattern:
         return _ast_struct(
             self.kind, {"text": self.text, "case_insensitive": self.case_insensitive_value}
         )
+
+
+_DEFAULT_RRF_K = 60
+"""The default reciprocal rank fusion constant ``c`` in ``1 / (c + rank)``."""
+
+
+@dataclass(frozen=True)
+class HybridVectorArm:
+    """The vector arm of a hybrid search: the ``k`` nearest ``property`` vectors.
+
+    A vector index on the step's label must cover ``property``. The server accepts
+    ``k`` from 1 to 800.
+    """
+
+    property: str
+    query_vector: PropertyInput
+    k: StreamBound
+
+    @classmethod
+    def of(cls, property: str, query_vector: Sequence[float], k: int) -> "HybridVectorArm":
+        """An arm with a literal f32 query vector and a literal ``k``."""
+        return cls(
+            property,
+            PropertyInput.value(PropertyValue.f32_array(query_vector)),
+            StreamBound.from_value(k),
+        )
+
+    @classmethod
+    def with_(
+        cls,
+        property: str,
+        query_vector: "PropertyInput | Expr | ParamRef | PropertyValue | Sequence[float]",
+        k: "StreamBound | Expr | ParamRef | int",
+    ) -> "HybridVectorArm":
+        """An arm whose query vector and ``k`` may be request parameters or expressions.
+
+        A literal list or tuple of numbers is sent as an f32 array, the only literal
+        vector the server accepts.
+        """
+        vector = (
+            PropertyInput.value(PropertyValue.f32_array(query_vector))
+            if isinstance(query_vector, (list, tuple))
+            else PropertyInput.from_value(query_vector)
+        )
+        return cls(property, vector, StreamBound.from_value(k))
+
+    def to_json(self) -> JsonValue:
+        return {"property": self.property, "query_vector": self.query_vector, "k": self.k}
+
+
+@dataclass(frozen=True)
+class HybridTextArm:
+    """The BM25 arm of a hybrid search: the ``k`` best ``property`` matches.
+
+    A text index on the step's label must cover ``property``. The server accepts
+    ``k`` from 1 to 800.
+    """
+
+    property: str
+    query_text: PropertyInput
+    k: StreamBound
+
+    @classmethod
+    def of(cls, property: str, query_text: str, k: int) -> "HybridTextArm":
+        """An arm with a literal query text and a literal ``k``."""
+        return cls(
+            property,
+            PropertyInput.value(PropertyValue.string(query_text)),
+            StreamBound.from_value(k),
+        )
+
+    @classmethod
+    def with_(
+        cls,
+        property: str,
+        query_text: "PropertyInput | Expr | ParamRef | PropertyValueInput",
+        k: "StreamBound | Expr | ParamRef | int",
+    ) -> "HybridTextArm":
+        """An arm whose query text and ``k`` may be request parameters or expressions."""
+        return cls(property, PropertyInput.from_value(query_text), StreamBound.from_value(k))
+
+    def to_json(self) -> JsonValue:
+        return {"property": self.property, "query_text": self.query_text, "k": self.k}
 
 
 @dataclass(frozen=True)
@@ -1471,14 +1565,23 @@ class IndexSpec:
 
     @classmethod
     def node_text(
-        cls, label: str, property: str, tenant_property: str | None = None
+        cls,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "IndexSpec":
+        if analyzer is not None and not isinstance(analyzer, TextAnalyzerKind):
+            raise TypeError(f"unsupported text analyzer kind: {analyzer!r}")
         return cls(
             "NodeText",
             {
                 "label": label,
                 "property": property,
                 "tenant_property": tenant_property if tenant_property is not None else _OMIT,
+                "analyzer": analyzer
+                if analyzer is not None and analyzer is not TextAnalyzerKind.STANDARD
+                else _OMIT,
             },
         )
 
@@ -1540,14 +1643,23 @@ class IndexSpec:
 
     @classmethod
     def edge_text(
-        cls, label: str, property: str, tenant_property: str | None = None
+        cls,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "IndexSpec":
+        if analyzer is not None and not isinstance(analyzer, TextAnalyzerKind):
+            raise TypeError(f"unsupported text analyzer kind: {analyzer!r}")
         return cls(
             "EdgeText",
             {
                 "label": label,
                 "property": property,
                 "tenant_property": tenant_property if tenant_property is not None else _OMIT,
+                "analyzer": analyzer
+                if analyzer is not None and analyzer is not TextAnalyzerKind.STANDARD
+                else _OMIT,
             },
         )
 
@@ -2100,6 +2212,94 @@ class Step:
         )
 
     @classmethod
+    def hybrid_search_nodes(
+        cls,
+        label: str,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: StreamBound,
+        rrf_k: int = _DEFAULT_RRF_K,
+        tenant_value: PropertyInput | None = None,
+    ) -> "Step":
+        return cls.struct(
+            "HybridSearchNodes",
+            {
+                "label": label,
+                "tenant_value": tenant_value if tenant_value is not None else _OMIT,
+                "vector": vector,
+                "text": text,
+                "rrf_k": rrf_k,
+                "limit": limit,
+            },
+        )
+
+    @classmethod
+    def hybrid_search_edges(
+        cls,
+        label: str,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: StreamBound,
+        rrf_k: int = _DEFAULT_RRF_K,
+        tenant_value: PropertyInput | None = None,
+    ) -> "Step":
+        return cls.struct(
+            "HybridSearchEdges",
+            {
+                "label": label,
+                "tenant_value": tenant_value if tenant_value is not None else _OMIT,
+                "vector": vector,
+                "text": text,
+                "rrf_k": rrf_k,
+                "limit": limit,
+            },
+        )
+
+    @classmethod
+    def hybrid_search_nodes_within(
+        cls,
+        label: str,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: StreamBound,
+        rrf_k: int = _DEFAULT_RRF_K,
+        tenant_value: PropertyInput | None = None,
+    ) -> "Step":
+        return cls.struct(
+            "HybridSearchNodesWithin",
+            {
+                "label": label,
+                "tenant_value": tenant_value if tenant_value is not None else _OMIT,
+                "vector": vector,
+                "text": text,
+                "rrf_k": rrf_k,
+                "limit": limit,
+            },
+        )
+
+    @classmethod
+    def hybrid_search_edges_within(
+        cls,
+        label: str,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: StreamBound,
+        rrf_k: int = _DEFAULT_RRF_K,
+        tenant_value: PropertyInput | None = None,
+    ) -> "Step":
+        return cls.struct(
+            "HybridSearchEdgesWithin",
+            {
+                "label": label,
+                "tenant_value": tenant_value if tenant_value is not None else _OMIT,
+                "vector": vector,
+                "text": text,
+                "rrf_k": rrf_k,
+                "limit": limit,
+            },
+        )
+
+    @classmethod
     def out(cls, label: str | None = None) -> "Step":
         return cls.newtype("Out", label)
 
@@ -2271,6 +2471,10 @@ class Step:
         return cls.struct("DropIndex", {"spec": spec})
 
     @classmethod
+    def get_index_build(cls, spec: IndexSpec) -> "Step":
+        return cls.struct("GetIndexBuild", {"spec": spec})
+
+    @classmethod
     def get_index_operation(cls, operation_id: str) -> "Step":
         """Build the raw AST terminal for an exact-scope status lookup."""
 
@@ -2320,15 +2524,27 @@ class Step:
 
     @classmethod
     def create_text_index_nodes(
-        cls, label: str, property: str, tenant_property: str | None = None
+        cls,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "Step":
-        return cls.create_index(IndexSpec.node_text(label, property, tenant_property), True)
+        return cls.create_index(
+            IndexSpec.node_text(label, property, tenant_property, analyzer), True
+        )
 
     @classmethod
     def create_text_index_edges(
-        cls, label: str, property: str, tenant_property: str | None = None
+        cls,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "Step":
-        return cls.create_index(IndexSpec.edge_text(label, property, tenant_property), True)
+        return cls.create_index(
+            IndexSpec.edge_text(label, property, tenant_property, analyzer), True
+        )
 
     @classmethod
     def add_n(cls, label: str, properties: Iterable[tuple[str, PropertyInput]]) -> "Step":
@@ -2475,6 +2691,8 @@ class Step:
             "TextSearchNodes",
             "VectorSearchEdges",
             "TextSearchEdges",
+            "HybridSearchNodes",
+            "HybridSearchEdges",
         }:
             return _ast_struct(self.variant, self.payload)
         if self.variant in {
@@ -2484,6 +2702,8 @@ class Step:
             "TextSearchEdgesWithin",
             "GrepNodesWithin",
             "GrepEdgesWithin",
+            "HybridSearchNodesWithin",
+            "HybridSearchEdgesWithin",
         }:
             return unary(self.variant, **self.payload)
         if self.variant in {"Out", "In", "Both", "OutE", "InE", "BothE"}:
@@ -2552,6 +2772,7 @@ class Step:
         if self.variant in {
             "CreateIndex",
             "DropIndex",
+            "GetIndexBuild",
             "GetIndexOperation",
             "RetryIndexOperation",
             "AbortIndexOperation",
@@ -2676,6 +2897,7 @@ class Traversal:
             "EdgeProperties",
             "CreateIndex",
             "DropIndex",
+            "GetIndexBuild",
             "GetIndexOperation",
             "RetryIndexOperation",
             "AbortIndexOperation",
@@ -2925,6 +3147,92 @@ class Traversal:
             raise TypeError("grep requires a node or edge traversal")
         return self._push(step(label, property, pattern))
 
+    def hybrid_search_nodes(
+        self,
+        label: str,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: StreamBound | Expr | ParamRef | int,
+        *,
+        rrf_k: int = _DEFAULT_RRF_K,
+        tenant_value: PropertyInput | Expr | ParamRef | PropertyValueInput | None = None,
+    ) -> "Traversal":
+        """Fuse one vector and one BM25 search over ``label`` nodes with reciprocal rank fusion.
+
+        Each ID scores ``sum(1 / (rrf_k + rank))`` over the arms that found it, with
+        1-based ranks. Rows are ordered by ``$rrf_score`` descending, then ``$id``
+        ascending, and the fused list is cut to ``limit`` (at most the two arms' ``k``
+        summed). Rows carry ``$rrf_score``, plus ``$distance`` / ``$score`` from the
+        arms that found them; bind after this step to keep them.
+        """
+        return self._push(
+            Step.hybrid_search_nodes(
+                label,
+                vector,
+                text,
+                StreamBound.from_value(limit),
+                rrf_k,
+                None if tenant_value is None else PropertyInput.from_value(tenant_value),
+            ),
+            "nodes",
+        )
+
+    def hybrid_search_edges(
+        self,
+        label: str,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: StreamBound | Expr | ParamRef | int,
+        *,
+        rrf_k: int = _DEFAULT_RRF_K,
+        tenant_value: PropertyInput | Expr | ParamRef | PropertyValueInput | None = None,
+    ) -> "Traversal":
+        """Edge form of ``hybrid_search_nodes`` over ``label`` edges."""
+        return self._push(
+            Step.hybrid_search_edges(
+                label,
+                vector,
+                text,
+                StreamBound.from_value(limit),
+                rrf_k,
+                None if tenant_value is None else PropertyInput.from_value(tenant_value),
+            ),
+            "edges",
+        )
+
+    def hybrid_search(
+        self,
+        label: str,
+        vector: HybridVectorArm,
+        text: HybridTextArm,
+        limit: StreamBound | Expr | ParamRef | int,
+        *,
+        rrf_k: int = _DEFAULT_RRF_K,
+        tenant_value: PropertyInput | Expr | ParamRef | PropertyValueInput | None = None,
+    ) -> "Traversal":
+        """Fuse both searches over the exact current node or edge stream.
+
+        Both arms rank only the stream's IDs, and each output row keeps the first
+        input row for its ID (bindings and path). Scoring, order and annotations
+        match ``hybrid_search_nodes``.
+        """
+        if self.state == "nodes":
+            step = Step.hybrid_search_nodes_within
+        elif self.state == "edges":
+            step = Step.hybrid_search_edges_within
+        else:
+            raise TypeError("hybrid_search requires a node or edge traversal")
+        return self._push(
+            step(
+                label,
+                vector,
+                text,
+                StreamBound.from_value(limit),
+                rrf_k,
+                None if tenant_value is None else PropertyInput.from_value(tenant_value),
+            )
+        )
+
     def text_search_edges(
         self,
         label: str,
@@ -2959,6 +3267,11 @@ class Traversal:
 
     def drop_index(self, spec: IndexSpec) -> "Traversal":
         return self._push(Step.drop_index(spec), "terminal", "write")
+
+    def get_index_build(self, spec: IndexSpec) -> "Traversal":
+        """Read the build for an exact index definition in the request's storage scope."""
+
+        return self._push(Step.get_index_build(spec), "terminal")
 
     def get_index_operation(self, operation_id: str) -> "Traversal":
         """Read one retained operation in the request's storage scope."""
@@ -3000,17 +3313,25 @@ class Traversal:
         )
 
     def create_text_index_nodes(
-        self, label: str, property: str, tenant_property: str | None = None
+        self,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "Traversal":
         return self.create_index_if_not_exists(
-            IndexSpec.node_text(label, property, tenant_property)
+            IndexSpec.node_text(label, property, tenant_property, analyzer)
         )
 
     def create_text_index_edges(
-        self, label: str, property: str, tenant_property: str | None = None
+        self,
+        label: str,
+        property: str,
+        tenant_property: str | None = None,
+        analyzer: TextAnalyzerKind | None = None,
     ) -> "Traversal":
         return self.create_index_if_not_exists(
-            IndexSpec.edge_text(label, property, tenant_property)
+            IndexSpec.edge_text(label, property, tenant_property, analyzer)
         )
 
     def out(self, label: str | None = None) -> "Traversal":
@@ -4417,10 +4738,16 @@ def _install_aliases() -> None:
             "vectorSearchEdgesWith": "vector_search_edges_with",
             "textSearchEdges": "text_search_edges",
             "textSearchEdgesWith": "text_search_edges_with",
+            "vectorSearch": "vector_search",
+            "vectorSearchWith": "vector_search_with",
             "textSearch": "text_search",
             "textSearchWith": "text_search_with",
+            "hybridSearchNodes": "hybrid_search_nodes",
+            "hybridSearchEdges": "hybrid_search_edges",
+            "hybridSearch": "hybrid_search",
             "createIndexIfNotExists": "create_index_if_not_exists",
             "dropIndex": "drop_index",
+            "getIndexBuild": "get_index_build",
             "getIndexOperation": "get_index_operation",
             "retryIndexOperation": "retry_index_operation",
             "abortIndexOperation": "abort_index_operation",
@@ -4637,6 +4964,8 @@ prelude = {
     "StreamBound": StreamBound,
     "CompareOp": CompareOp,
     "GrepPattern": GrepPattern,
+    "HybridTextArm": HybridTextArm,
+    "HybridVectorArm": HybridVectorArm,
     "Predicate": Predicate,
     "SourcePredicate": SourcePredicate,
     "PropertyProjection": PropertyProjection,
@@ -4655,6 +4984,7 @@ prelude = {
     "parse_index_ddl_receipt": parse_index_ddl_receipt,
     "parse_index_operation_status": parse_index_operation_status,
     "RangeIndexDirection": RangeIndexDirection,
+    "TextAnalyzerKind": TextAnalyzerKind,
     "VectorDistanceMetric": VectorDistanceMetric,
     "Traversal": Traversal,
     "SubTraversal": SubTraversal,
@@ -4694,6 +5024,8 @@ __all__ = [
     "Expr",
     "ExprProjection",
     "GrepPattern",
+    "HybridTextArm",
+    "HybridVectorArm",
     "BytesLiteral",
     "F32Literal",
     "F64Literal",
@@ -4715,6 +5047,7 @@ __all__ = [
     "IndexOperationAborted",
     "IndexOperationStatus",
     "RangeIndexDirection",
+    "TextAnalyzerKind",
     "VectorDistanceMetric",
     "ShortestPathDirection",
     "JsonValue",

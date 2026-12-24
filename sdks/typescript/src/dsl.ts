@@ -594,6 +594,12 @@ export enum VectorDistanceMetric {
   Manhattan = "manhattan",
 }
 
+export enum TextAnalyzerKind {
+  Standard = "standard",
+  StandardStemEn = "standard_stem_en",
+  WhitespaceLowercase = "whitespace_lowercase",
+}
+
 function rangeIndexFields(label: string, property: string, direction: RangeIndexDirection): Record<string, unknown> {
   return { label, property, direction };
 }
@@ -752,6 +758,77 @@ export class GrepPattern implements Encodable {
   toJSON(): JsonValue {
     return astTag(this.kind, { text: this.text, case_insensitive: this.caseInsensitiveValue });
   }
+}
+
+/** The default RRF constant `c` in `1 / (c + rank)`. */
+const DEFAULT_RRF_K = 60;
+
+/**
+ * The vector arm of a hybrid search: the `k` nearest `property` vectors to the
+ * query vector, ranked by distance. A vector index on the step's label must cover
+ * `property`. The server accepts `k` from 1 to 800.
+ */
+export class HybridVectorArm implements Encodable {
+  private constructor(
+    readonly property: string,
+    readonly queryVector: PropertyInput,
+    readonly k: StreamBound,
+  ) {}
+  /** An arm with a literal f32 query vector and a literal `k`. */
+  static of(property: string, queryVector: number[], k: number): HybridVectorArm {
+    return new HybridVectorArm(property, PropertyInput.value(PropertyValue.f32Array(queryVector)), StreamBound.from(k));
+  }
+  /**
+   * An arm whose query vector and `k` may be request parameters or expressions.
+   * A literal `number[]` is sent as an f32 array, the only literal vector the server accepts.
+   */
+  static with(
+    property: string,
+    queryVector: PropertyInput | Expr | ParamRef | PropertyValue | number[],
+    k: StreamBound | Expr | ParamRef | number | bigint,
+  ): HybridVectorArm {
+    const input = Array.isArray(queryVector) ? PropertyInput.value(PropertyValue.f32Array(queryVector)) : PropertyInput.from(queryVector);
+    return new HybridVectorArm(property, input, StreamBound.from(k));
+  }
+  toJSON(): JsonValue {
+    return { property: this.property, query_vector: this.queryVector, k: this.k };
+  }
+}
+
+/**
+ * The BM25 arm of a hybrid search: the `k` best `property` matches for the query
+ * text, ranked by score. A text index on the step's label must cover `property`.
+ * The server accepts `k` from 1 to 800.
+ */
+export class HybridTextArm implements Encodable {
+  private constructor(
+    readonly property: string,
+    readonly queryText: PropertyInput,
+    readonly k: StreamBound,
+  ) {}
+  /** An arm with a literal query text and a literal `k`. */
+  static of(property: string, queryText: string, k: number): HybridTextArm {
+    return new HybridTextArm(property, PropertyInput.value(PropertyValue.string(queryText)), StreamBound.from(k));
+  }
+  /** An arm whose query text and `k` may be request parameters or expressions. */
+  static with(
+    property: string,
+    queryText: PropertyInput | Expr | ParamRef | PropertyValueInput,
+    k: StreamBound | Expr | ParamRef | number | bigint,
+  ): HybridTextArm {
+    return new HybridTextArm(property, PropertyInput.from(queryText as never), StreamBound.from(k));
+  }
+  toJSON(): JsonValue {
+    return { property: this.property, query_text: this.queryText, k: this.k };
+  }
+}
+
+/** Optional inputs of a hybrid search step. */
+export interface HybridSearchOptions {
+  /** The positive RRF constant `c` in `1 / (c + rank)`. Defaults to 60. */
+  rrfK?: number;
+  /** The tenant both arms search; both indexes must partition by the same property. */
+  tenantValue?: PropertyInput | Expr | ParamRef | PropertyValueInput | null;
 }
 
 export class Predicate implements Encodable {
@@ -1172,8 +1249,16 @@ export class IndexSpec implements Encodable {
     if (!Object.values(VectorDistanceMetric).includes(metric)) throw new TypeError(`unsupported vector distance metric: ${String(metric)}`);
     return new IndexSpec("NodeVector", { label, property, dimension, metric, tenant_property: tenantProperty ?? undefined });
   }
-  static nodeText(label: string, property: string, tenantProperty?: string | null): IndexSpec {
-    return new IndexSpec("NodeText", { label, property, tenant_property: tenantProperty ?? undefined });
+  static nodeText(label: string, property: string, tenantProperty?: string | null, analyzer?: TextAnalyzerKind | null): IndexSpec {
+    if (analyzer != null && !Object.values(TextAnalyzerKind).includes(analyzer)) {
+      throw new TypeError(`unsupported text analyzer kind: ${String(analyzer)}`);
+    }
+    return new IndexSpec("NodeText", {
+      label,
+      property,
+      tenant_property: tenantProperty ?? undefined,
+      analyzer: analyzer != null && analyzer !== TextAnalyzerKind.Standard ? analyzer : undefined,
+    });
   }
   static edgeVector(
     label: string,
@@ -1187,8 +1272,16 @@ export class IndexSpec implements Encodable {
     if (!Object.values(VectorDistanceMetric).includes(metric)) throw new TypeError(`unsupported vector distance metric: ${String(metric)}`);
     return new IndexSpec("EdgeVector", { label, property, dimension, metric, tenant_property: tenantProperty ?? undefined });
   }
-  static edgeText(label: string, property: string, tenantProperty?: string | null): IndexSpec {
-    return new IndexSpec("EdgeText", { label, property, tenant_property: tenantProperty ?? undefined });
+  static edgeText(label: string, property: string, tenantProperty?: string | null, analyzer?: TextAnalyzerKind | null): IndexSpec {
+    if (analyzer != null && !Object.values(TextAnalyzerKind).includes(analyzer)) {
+      throw new TypeError(`unsupported text analyzer kind: ${String(analyzer)}`);
+    }
+    return new IndexSpec("EdgeText", {
+      label,
+      property,
+      tenant_property: tenantProperty ?? undefined,
+      analyzer: analyzer != null && analyzer !== TextAnalyzerKind.Standard ? analyzer : undefined,
+    });
   }
   /** Substring index over one String property of a node label: candidates for contains, grep and regex filters. */
   static nodeSubstring(label: string, property: string): IndexSpec {
@@ -1567,6 +1660,46 @@ export class Step implements Encodable {
   static grepEdgesWithin(label: string, property: string, pattern: GrepPattern): Step {
     return Step.struct("GrepEdgesWithin", { label, property, pattern });
   }
+  static hybridSearchNodes(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound,
+    rrfK: number,
+    tenantValue?: PropertyInput | null,
+  ): Step {
+    return Step.struct("HybridSearchNodes", { label, tenant_value: tenantValue ?? undefined, vector, text, rrf_k: rrfK, limit });
+  }
+  static hybridSearchEdges(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound,
+    rrfK: number,
+    tenantValue?: PropertyInput | null,
+  ): Step {
+    return Step.struct("HybridSearchEdges", { label, tenant_value: tenantValue ?? undefined, vector, text, rrf_k: rrfK, limit });
+  }
+  static hybridSearchNodesWithin(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound,
+    rrfK: number,
+    tenantValue?: PropertyInput | null,
+  ): Step {
+    return Step.struct("HybridSearchNodesWithin", { label, tenant_value: tenantValue ?? undefined, vector, text, rrf_k: rrfK, limit });
+  }
+  static hybridSearchEdgesWithin(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound,
+    rrfK: number,
+    tenantValue?: PropertyInput | null,
+  ): Step {
+    return Step.struct("HybridSearchEdgesWithin", { label, tenant_value: tenantValue ?? undefined, vector, text, rrf_k: rrfK, limit });
+  }
   static out(label?: string | null): Step {
     return Step.newtype("Out", label ?? null);
   }
@@ -1677,6 +1810,9 @@ export class Step implements Encodable {
   static dropIndex(spec: IndexSpec): Step {
     return Step.struct("DropIndex", { spec });
   }
+  static getIndexBuild(spec: IndexSpec): Step {
+    return Step.struct("GetIndexBuild", { spec });
+  }
   /** Build the raw AST terminal for an exact-scope operation lookup. */
   static getIndexOperation(operationId: string): Step {
     return Step.struct("GetIndexOperation", { operation_id: indexOperationId(operationId) });
@@ -1707,11 +1843,11 @@ export class Step implements Encodable {
   ): Step {
     return Step.createIndex(IndexSpec.edgeVector(label, property, dimension, metric, tenantProperty), true);
   }
-  static createTextIndexNodes(label: string, property: string, tenantProperty?: string | null): Step {
-    return Step.createIndex(IndexSpec.nodeText(label, property, tenantProperty), true);
+  static createTextIndexNodes(label: string, property: string, tenantProperty?: string | null, analyzer?: TextAnalyzerKind | null): Step {
+    return Step.createIndex(IndexSpec.nodeText(label, property, tenantProperty, analyzer), true);
   }
-  static createTextIndexEdges(label: string, property: string, tenantProperty?: string | null): Step {
-    return Step.createIndex(IndexSpec.edgeText(label, property, tenantProperty), true);
+  static createTextIndexEdges(label: string, property: string, tenantProperty?: string | null, analyzer?: TextAnalyzerKind | null): Step {
+    return Step.createIndex(IndexSpec.edgeText(label, property, tenantProperty, analyzer), true);
   }
   static addN(label: string, properties: [string, PropertyInput][]): Step {
     return Step.struct("AddN", { label, properties });
@@ -1818,6 +1954,8 @@ export class Step implements Encodable {
       case "TextSearchNodes":
       case "VectorSearchEdges":
       case "TextSearchEdges":
+      case "HybridSearchNodes":
+      case "HybridSearchEdges":
         return astTag(this.variant, this.payload as Record<string, unknown>);
       case "VectorSearchNodesWithin":
       case "VectorSearchEdgesWithin":
@@ -1825,6 +1963,8 @@ export class Step implements Encodable {
       case "TextSearchEdgesWithin":
       case "GrepNodesWithin":
       case "GrepEdgesWithin":
+      case "HybridSearchNodesWithin":
+      case "HybridSearchEdgesWithin":
         return unary(this.variant, this.payload as Record<string, unknown>);
       case "Out":
       case "In":
@@ -1901,6 +2041,7 @@ export class Step implements Encodable {
         return unary("ProjectBindings", this.payload as Record<string, unknown>);
       case "CreateIndex":
       case "DropIndex":
+      case "GetIndexBuild":
       case "GetIndexOperation":
       case "RetryIndexOperation":
       case "AbortIndexOperation":
@@ -2018,6 +2159,7 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
         "EdgeProperties",
         "CreateIndex",
         "DropIndex",
+        "GetIndexBuild",
         "GetIndexOperation",
         "RetryIndexOperation",
         "AbortIndexOperation",
@@ -2253,6 +2395,85 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
     const step = this.state === "nodes" ? Step.grepNodesWithin(label, property, pattern) : Step.grepEdgesWithin(label, property, pattern);
     return this.push(step, this.state, this.mode) as Traversal<T, M>;
   }
+  /**
+   * Reciprocal rank fusion of one vector and one BM25 search over `label` nodes.
+   *
+   * Each arm ranks its own `k` results; IDs are scored `Σ 1 / (rrfK + rank)` with
+   * 1-based ranks, ordered by `$rrf_score` descending then `$id` ascending, and
+   * the fused list is cut to `limit` (at most the two arms' `k` summed). Rows carry
+   * `$rrf_score`, plus `$distance` / `$score` from the arms that found them. Bind
+   * after this step to keep them.
+   */
+  hybridSearchNodes(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound | Expr | ParamRef | number | bigint,
+    options: HybridSearchOptions = {},
+  ): Traversal<"nodes", M> {
+    return this.push(
+      Step.hybridSearchNodes(
+        label,
+        vector,
+        text,
+        StreamBound.from(limit),
+        options.rrfK ?? DEFAULT_RRF_K,
+        options.tenantValue == null ? null : PropertyInput.from(options.tenantValue as never),
+      ),
+      "nodes",
+      this.mode,
+    ) as Traversal<"nodes", M>;
+  }
+  /** Edge form of `hybridSearchNodes`: fuses one vector and one BM25 search over `label` edges. */
+  hybridSearchEdges(
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound | Expr | ParamRef | number | bigint,
+    options: HybridSearchOptions = {},
+  ): Traversal<"edges", M> {
+    return this.push(
+      Step.hybridSearchEdges(
+        label,
+        vector,
+        text,
+        StreamBound.from(limit),
+        options.rrfK ?? DEFAULT_RRF_K,
+        options.tenantValue == null ? null : PropertyInput.from(options.tenantValue as never),
+      ),
+      "edges",
+      this.mode,
+    ) as Traversal<"edges", M>;
+  }
+  /**
+   * Fuse one vector and one BM25 search over the exact current node/edge stream:
+   * both arms rank only its IDs, and each output row keeps the first input row
+   * for its ID (bindings and path). Scoring, order and annotations match
+   * `hybridSearchNodes`; bind after this step to keep `$rrf_score`.
+   */
+  hybridSearch<T extends "nodes" | "edges">(
+    this: Traversal<T, M>,
+    label: string,
+    vector: HybridVectorArm,
+    text: HybridTextArm,
+    limit: StreamBound | Expr | ParamRef | number | bigint,
+    options: HybridSearchOptions = {},
+  ): Traversal<T, M> {
+    if (this.state !== "nodes" && this.state !== "edges") throw new TypeError("hybridSearch requires a node or edge traversal");
+    const step = this.state === "nodes" ? Step.hybridSearchNodesWithin : Step.hybridSearchEdgesWithin;
+    return this.push(
+      step(
+        label,
+        vector,
+        text,
+        StreamBound.from(limit),
+        options.rrfK ?? DEFAULT_RRF_K,
+        options.tenantValue == null ? null : PropertyInput.from(options.tenantValue as never),
+      ),
+      this.state,
+      this.mode,
+    ) as Traversal<T, M>;
+  }
   textSearchEdges(
     label: string,
     property: string,
@@ -2287,6 +2508,10 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
   dropIndex(spec: IndexSpec): Traversal<"terminal", "write"> {
     return this.push(Step.dropIndex(spec), "terminal", "write") as Traversal<"terminal", "write">;
   }
+  /** Read the build for an exact index definition in the request's storage scope. */
+  getIndexBuild(spec: IndexSpec): Traversal<"terminal", M> {
+    return this.push(Step.getIndexBuild(spec), "terminal", this.mode) as Traversal<"terminal", M>;
+  }
   /** Read one retained operation in the request's storage scope. */
   getIndexOperation(operationId: string): Traversal<"terminal", M> {
     return this.push(Step.getIndexOperation(operationId), "terminal", this.mode) as Traversal<"terminal", M>;
@@ -2317,11 +2542,21 @@ export class Traversal<S extends TraversalState = "nodes", M extends MutationMod
   ): Traversal<"terminal", "write"> {
     return this.createIndexIfNotExists(IndexSpec.edgeVector(label, property, dimension, metric, tenantProperty));
   }
-  createTextIndexNodes(label: string, property: string, tenantProperty?: string | null): Traversal<"terminal", "write"> {
-    return this.createIndexIfNotExists(IndexSpec.nodeText(label, property, tenantProperty));
+  createTextIndexNodes(
+    label: string,
+    property: string,
+    tenantProperty?: string | null,
+    analyzer?: TextAnalyzerKind | null,
+  ): Traversal<"terminal", "write"> {
+    return this.createIndexIfNotExists(IndexSpec.nodeText(label, property, tenantProperty, analyzer));
   }
-  createTextIndexEdges(label: string, property: string, tenantProperty?: string | null): Traversal<"terminal", "write"> {
-    return this.createIndexIfNotExists(IndexSpec.edgeText(label, property, tenantProperty));
+  createTextIndexEdges(
+    label: string,
+    property: string,
+    tenantProperty?: string | null,
+    analyzer?: TextAnalyzerKind | null,
+  ): Traversal<"terminal", "write"> {
+    return this.createIndexIfNotExists(IndexSpec.edgeText(label, property, tenantProperty, analyzer));
   }
   out(label?: string | null): Traversal<"nodes", M> {
     return this.push(Step.out(label), "nodes", this.mode) as Traversal<"nodes", M>;
@@ -3510,6 +3745,7 @@ export const prelude = {
   RepeatConfig,
   IndexSpec,
   RangeIndexDirection,
+  TextAnalyzerKind,
   VectorDistanceMetric,
   Traversal,
   SubTraversal,

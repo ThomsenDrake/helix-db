@@ -1000,6 +1000,14 @@ const (
 	VectorDistanceManhattan VectorDistanceMetric = "manhattan"
 )
 
+type TextAnalyzerKind string
+
+const (
+	TextAnalyzerStandard            TextAnalyzerKind = "standard"
+	TextAnalyzerStandardStemEn      TextAnalyzerKind = "standard_stem_en"
+	TextAnalyzerWhitespaceLowercase TextAnalyzerKind = "whitespace_lowercase"
+)
+
 type RepeatConfig struct {
 	Traversal     SubTraversal `json:"traversal"`
 	Times         *int         `json:"times"`
@@ -1439,11 +1447,17 @@ func NodeVectorIndex(label, property string, dimension uint, metric VectorDistan
 func NodeTextIndex(label, property string, tenantProperty ...string) IndexSpec {
 	return tenantIndex("NodeText", label, property, tenantProperty...)
 }
+func NodeTextIndexWithAnalyzer(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) IndexSpec {
+	return textIndexWithAnalyzer("NodeText", label, property, analyzer, tenantProperty...)
+}
 func EdgeVectorIndex(label, property string, dimension uint, metric VectorDistanceMetric, tenantProperty ...string) IndexSpec {
 	return vectorIndex("EdgeVector", label, property, dimension, metric, tenantProperty...)
 }
 func EdgeTextIndex(label, property string, tenantProperty ...string) IndexSpec {
 	return tenantIndex("EdgeText", label, property, tenantProperty...)
+}
+func EdgeTextIndexWithAnalyzer(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) IndexSpec {
+	return textIndexWithAnalyzer("EdgeText", label, property, analyzer, tenantProperty...)
 }
 
 // NodeSubstringIndex is a substring index over one String property of a node
@@ -1478,6 +1492,22 @@ func tenantIndex(kind, label, property string, tenantProperty ...string) IndexSp
 	value := map[string]any{"label": label, "property": property}
 	if len(tenantProperty) > 0 && tenantProperty[0] != "" {
 		value["tenant_property"] = tenantProperty[0]
+	}
+	return IndexSpec{kind: kind, value: value}
+}
+
+func textIndexWithAnalyzer(kind, label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) IndexSpec {
+	switch analyzer {
+	case TextAnalyzerStandard, TextAnalyzerStandardStemEn, TextAnalyzerWhitespaceLowercase:
+	default:
+		panic("helix: unsupported text analyzer kind")
+	}
+	value := map[string]any{"label": label, "property": property}
+	if len(tenantProperty) > 0 && tenantProperty[0] != "" {
+		value["tenant_property"] = tenantProperty[0]
+	}
+	if analyzer != TextAnalyzerStandard {
+		value["analyzer"] = analyzer
 	}
 	return IndexSpec{kind: kind, value: value}
 }
@@ -1524,6 +1554,74 @@ type grepStep struct {
 	Pattern  GrepPattern `json:"pattern"`
 }
 
+// defaultRRFK is the reciprocal rank fusion constant c in 1 / (c + rank) that
+// hybrid search steps use unless HybridRRFK sets another.
+const defaultRRFK uint32 = 60
+
+// HybridVectorArm is the vector arm of a hybrid search: the K nearest Property
+// vectors to QueryVector, ranked by distance. A vector index on the step's label
+// must cover Property. The server accepts K from 1 to 800.
+type HybridVectorArm struct {
+	Property    string        `json:"property"`
+	QueryVector PropertyInput `json:"query_vector"`
+	K           StreamBound   `json:"k"`
+}
+
+// HybridTextArm is the BM25 arm of a hybrid search: the K best Property matches
+// for QueryText, ranked by score. A text index on the step's label must cover
+// Property. The server accepts K from 1 to 800.
+type HybridTextArm struct {
+	Property  string        `json:"property"`
+	QueryText PropertyInput `json:"query_text"`
+	K         StreamBound   `json:"k"`
+}
+
+// VectorArm builds a hybrid vector arm. queryVector may be a []float32 or
+// []float64 literal (sent as f32), a PropertyInput or an expression; k may be a
+// literal count, a StreamBound or an expression.
+func VectorArm(property string, queryVector any, k any) HybridVectorArm {
+	return HybridVectorArm{Property: property, QueryVector: vectorSearchInput(queryVector), K: streamBoundOf(k)}
+}
+
+// TextArm builds a hybrid BM25 arm. queryText may be a string literal, a
+// PropertyInput or an expression; k may be a literal count, a StreamBound or an
+// expression.
+func TextArm(property string, queryText any, k any) HybridTextArm {
+	return HybridTextArm{Property: property, QueryText: propertyInputOf(queryText), K: streamBoundOf(k)}
+}
+
+type hybridSearchStep struct {
+	Label       string          `json:"label"`
+	TenantValue *PropertyInput  `json:"tenant_value,omitempty"`
+	Vector      HybridVectorArm `json:"vector"`
+	Text        HybridTextArm   `json:"text"`
+	RRFK        uint32          `json:"rrf_k"`
+	Limit       StreamBound     `json:"limit"`
+}
+
+// HybridSearchOption sets an optional input of a hybrid search step.
+type HybridSearchOption func(*hybridSearchStep)
+
+// HybridRRFK sets the positive reciprocal rank fusion constant c in
+// 1 / (c + rank). The server rejects 0.
+func HybridRRFK(k uint32) HybridSearchOption {
+	return func(s *hybridSearchStep) { s.RRFK = k }
+}
+
+// HybridTenant sets the tenant both arms search; both indexes must partition by
+// the same property. A nil value leaves the search unscoped.
+func HybridTenant(value any) HybridSearchOption {
+	return func(s *hybridSearchStep) { s.TenantValue = tenantInput([]any{value}) }
+}
+
+func hybridSearch(label string, vector HybridVectorArm, text HybridTextArm, limit any, opts []HybridSearchOption) hybridSearchStep {
+	s := hybridSearchStep{Label: label, Vector: vector, Text: text, RRFK: defaultRRFK, Limit: streamBoundOf(limit)}
+	for _, opt := range opts {
+		opt(&s)
+	}
+	return s
+}
+
 func CreateVectorIndexNodesStep(
 	label, property string,
 	dimension uint,
@@ -1546,8 +1644,16 @@ func CreateTextIndexNodesStep(label, property string, tenantProperty ...string) 
 	return createIndexStep(NodeTextIndex(label, property, tenantProperty...))
 }
 
+func CreateTextIndexNodesWithAnalyzerStep(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) Step {
+	return createIndexStep(NodeTextIndexWithAnalyzer(label, property, analyzer, tenantProperty...))
+}
+
 func CreateTextIndexEdgesStep(label, property string, tenantProperty ...string) Step {
 	return createIndexStep(EdgeTextIndex(label, property, tenantProperty...))
+}
+
+func CreateTextIndexEdgesWithAnalyzerStep(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) Step {
+	return createIndexStep(EdgeTextIndexWithAnalyzer(label, property, analyzer, tenantProperty...))
 }
 
 func createIndexStep(spec IndexSpec) Step {
@@ -1589,13 +1695,14 @@ func (s Step) ToAST(input any) (any, error) {
 		return astStruct("Edges", map[string]any{"reference": s.value}), nil
 	case "EWhere":
 		return astStruct("EdgesWhere", map[string]any{"predicate": s.value}), nil
-	case "VectorSearchNodes", "TextSearchNodes", "VectorSearchEdges", "TextSearchEdges":
+	case "VectorSearchNodes", "TextSearchNodes", "VectorSearchEdges", "TextSearchEdges", "HybridSearchNodes", "HybridSearchEdges":
 		fields, err := jsonFields(s.value)
 		if err != nil {
 			return nil, err
 		}
 		return astStruct(s.kind, fields), nil
-	case "VectorSearchNodesWithin", "VectorSearchEdgesWithin", "TextSearchNodesWithin", "TextSearchEdgesWithin", "GrepNodesWithin", "GrepEdgesWithin":
+	case "VectorSearchNodesWithin", "VectorSearchEdgesWithin", "TextSearchNodesWithin", "TextSearchEdgesWithin", "GrepNodesWithin", "GrepEdgesWithin",
+		"HybridSearchNodesWithin", "HybridSearchEdgesWithin":
 		fields, err := jsonFields(s.value)
 		if err != nil {
 			return nil, err
@@ -1657,7 +1764,7 @@ func (s Step) ToAST(input any) (any, error) {
 			return nil, err
 		}
 		return unary("ProjectBindings", fields)
-	case "CreateIndex", "DropIndex", "GetIndexOperation", "RetryIndexOperation", "AbortIndexOperation":
+	case "CreateIndex", "DropIndex", "GetIndexBuild", "GetIndexOperation", "RetryIndexOperation", "AbortIndexOperation":
 		fields, err := jsonFields(s.value)
 		if err != nil {
 			return nil, err
@@ -1929,6 +2036,37 @@ func (t *Traversal) GrepNodesWithin(label, property string, pattern GrepPattern)
 func (t *Traversal) GrepEdgesWithin(label, property string, pattern GrepPattern) *Traversal {
 	return t.add(step("GrepEdgesWithin", grepStep{Label: label, Property: property, Pattern: pattern}))
 }
+
+// HybridSearchNodes fuses one vector and one BM25 search over label nodes with
+// reciprocal rank fusion. Each ID scores the sum of 1 / (rrf_k + rank) over the
+// arms that found it, with 1-based ranks. Rows are ordered by $rrf_score
+// descending, then $id ascending, and the fused list is cut to limit, which
+// must be at most the two arms' K summed. Rows carry $rrf_score, plus $distance
+// / $score from the arms that found them; bind after this step to keep them.
+// rrf_k is 60 unless HybridRRFK sets it.
+func (t *Traversal) HybridSearchNodes(label string, vector HybridVectorArm, text HybridTextArm, limit any, opts ...HybridSearchOption) *Traversal {
+	return t.add(step("HybridSearchNodes", hybridSearch(label, vector, text, limit, opts)))
+}
+
+// HybridSearchEdges fuses one vector and one BM25 search over label edges; see
+// HybridSearchNodes.
+func (t *Traversal) HybridSearchEdges(label string, vector HybridVectorArm, text HybridTextArm, limit any, opts ...HybridSearchOption) *Traversal {
+	return t.add(step("HybridSearchEdges", hybridSearch(label, vector, text, limit, opts)))
+}
+
+// HybridSearchNodesWithin fuses both searches over the exact current node
+// stream: both arms rank only its IDs, and each output row keeps the first
+// input row for its ID (bindings and path). See HybridSearchNodes.
+func (t *Traversal) HybridSearchNodesWithin(label string, vector HybridVectorArm, text HybridTextArm, limit any, opts ...HybridSearchOption) *Traversal {
+	return t.add(step("HybridSearchNodesWithin", hybridSearch(label, vector, text, limit, opts)))
+}
+
+// HybridSearchEdgesWithin fuses both searches over the exact current edge
+// stream; see HybridSearchNodesWithin.
+func (t *Traversal) HybridSearchEdgesWithin(label string, vector HybridVectorArm, text HybridTextArm, limit any, opts ...HybridSearchOption) *Traversal {
+	return t.add(step("HybridSearchEdgesWithin", hybridSearch(label, vector, text, limit, opts)))
+}
+
 func (t *Traversal) TextSearchEdges(label, property string, queryText any, k any, tenantValue ...any) *Traversal {
 	return t.TextSearchEdgesWith(label, property, propertyInputOf(queryText), streamBoundOf(k), tenantInput(tenantValue))
 }
@@ -2101,6 +2239,13 @@ func (t *Traversal) DropIndex(spec IndexSpec) *Traversal {
 	}{spec}))
 }
 
+// GetIndexBuild reads the build for an exact definition in the request storage scope.
+func (t *Traversal) GetIndexBuild(spec IndexSpec) *Traversal {
+	return t.addTerminal(step("GetIndexBuild", struct {
+		Spec IndexSpec `json:"spec"`
+	}{spec}))
+}
+
 // GetIndexOperation reads one retained operation in the request storage scope.
 func (t *Traversal) GetIndexOperation(operationID string) *Traversal {
 	id, err := validateIndexOperationID(operationID)
@@ -2155,8 +2300,14 @@ func (t *Traversal) CreateVectorIndexEdges(
 func (t *Traversal) CreateTextIndexNodes(label, property string, tenantProperty ...string) *Traversal {
 	return t.CreateIndexIfNotExists(NodeTextIndex(label, property, tenantProperty...))
 }
+func (t *Traversal) CreateTextIndexNodesWithAnalyzer(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) *Traversal {
+	return t.CreateIndexIfNotExists(NodeTextIndexWithAnalyzer(label, property, analyzer, tenantProperty...))
+}
 func (t *Traversal) CreateTextIndexEdges(label, property string, tenantProperty ...string) *Traversal {
 	return t.CreateIndexIfNotExists(EdgeTextIndex(label, property, tenantProperty...))
+}
+func (t *Traversal) CreateTextIndexEdgesWithAnalyzer(label, property string, analyzer TextAnalyzerKind, tenantProperty ...string) *Traversal {
+	return t.CreateIndexIfNotExists(EdgeTextIndexWithAnalyzer(label, property, analyzer, tenantProperty...))
 }
 func (t *Traversal) Fold() *Traversal       { return t.add(unitStep("Fold")) }
 func (t *Traversal) Unfold() *Traversal     { return t.add(unitStep("Unfold")) }
