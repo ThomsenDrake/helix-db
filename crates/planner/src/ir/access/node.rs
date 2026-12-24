@@ -67,6 +67,19 @@ pub enum NodeAccessPlan {
         #[serde(default)]
         iteration: ir::RangeScanIteration,
     },
+    /// Label-scoped rows ordered by a range index, including rows missing the
+    /// indexed property in full `ORDER BY` total order.
+    OrderedRange {
+        /// Index metadata.
+        index: catalog::NodeRangeIndexMeta,
+        /// Key.
+        key: catalog::ScopedPropertyDirectionKey,
+        /// Traversal within the physical lane.
+        #[serde(default)]
+        iteration: ir::RangeScanIteration,
+        /// Label-scoped rows ordered by the index.
+        scope: Box<NodeAccessSourcePlan>,
+    },
     /// Vector search.
     VectorSearch {
         /// Key.
@@ -88,6 +101,13 @@ pub enum NodeAccessPlan {
         query_text: ir::TextQueryInputPlan,
         /// Result count.
         k: ir::SearchLimitPlan,
+    },
+    /// Reciprocal rank fusion of one vector and one BM25 search over one
+    /// node label. Rows are ordered `$rrf_score` descending, `$id`
+    /// ascending.
+    HybridSearch {
+        /// Validated hybrid search plan.
+        plan: Box<ir::HybridSearchPlan>,
     },
     /// Set intersection. A pure-secondary intersection is ordered only when a
     /// direct range child is selected as its executable driver; otherwise it

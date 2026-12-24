@@ -24,8 +24,10 @@ pub(in crate::rules) fn edge_access_contract(
         | ir::EdgeAccessPlan::LabelScan { .. }
         | ir::EdgeAccessPlan::EqualityIndex { .. }
         | ir::EdgeAccessPlan::RangeIndex { .. }
+        | ir::EdgeAccessPlan::OrderedRange { .. }
         | ir::EdgeAccessPlan::VectorSearch { .. }
         | ir::EdgeAccessPlan::TextSearch { .. }
+        | ir::EdgeAccessPlan::HybridSearch { .. }
         | ir::EdgeAccessPlan::ScanThenFilter { .. }
         | ir::EdgeAccessPlan::SubstringFilter(_)
         | ir::EdgeAccessPlan::BranchResidualUnion(_) => None,
@@ -101,10 +103,23 @@ impl shared::AccessSourceFamily for EdgeAccessFamily {
                     iteration: *iteration,
                 }
             }
+            ir::EdgeAccessPlan::OrderedRange {
+                key,
+                iteration,
+                scope,
+                ..
+            } => shared::AccessSourceParts::OrderedRange {
+                key,
+                iteration: *iteration,
+                scope: scope.as_ref(),
+            },
             ir::EdgeAccessPlan::VectorSearch { k, .. } => {
                 shared::AccessSourceParts::VectorSearch { k }
             }
             ir::EdgeAccessPlan::TextSearch { k, .. } => shared::AccessSourceParts::TextSearch { k },
+            ir::EdgeAccessPlan::HybridSearch { plan } => {
+                shared::AccessSourceParts::HybridSearch { plan }
+            }
             ir::EdgeAccessPlan::Intersect(plans) => shared::AccessSourceParts::Intersect(
                 plans.iter().map(|plan| plan.as_ref()).collect(),
             ),

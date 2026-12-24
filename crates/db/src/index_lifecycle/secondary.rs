@@ -42,7 +42,7 @@ use crate::encoding::v2::keys::{
 #[cfg(test)]
 use crate::encoding::v2::values::id_allocation::IdAllocationWatermarkValue;
 use crate::encoding::v2::values::property::equality_index_value::{
-    project_equality_value, EqualityValueProjection,
+    prepare_equality_value, project_equality_value, EqualityValueProjection,
 };
 use crate::encoding::v2::values::property::range_index_value::{
     project_range_value, CanonicalRangeValue, RangeValueProjection,
@@ -85,8 +85,8 @@ pub(crate) use exact::scan_active_range_generation_with_membership;
 pub(crate) use exact::{
     count_active_range_generation_with_membership, lookup_active_equality_batch_admitted,
     lookup_active_equality_generations_admitted, lookup_active_equality_point_admitted,
-    record_equality_graph_read, scan_active_range_generation_ordered, ExactRangeScanProgress,
-    OrderedRangeCursor,
+    record_equality_graph_read, scan_active_range_generation_ordered, EqualityLane,
+    ExactRangeScanProgress, OrderedRangeCursor,
 };
 #[cfg(test)]
 pub(crate) use exact::{
@@ -4719,7 +4719,11 @@ pub(crate) async fn unindexed_label_rows(
         let Some(handle) = lane else {
             return Ok(roaring::RoaringTreemap::new());
         };
-        equality_lane_rows(reader, handle, compatibility, deadline).await
+        let lane = EqualityLane {
+            handle: handle.clone(),
+            compatibility,
+        };
+        exact::equality_lane_rows(reader, lane, deadline).await
     };
     let (mut candidates, held) = match reads {
         LabelLaneReads::Concurrent => futures::try_join!(rows, held)?,
@@ -4732,72 +4736,29 @@ pub(crate) async fn unindexed_label_rows(
     Ok(candidates)
 }
 
-/// Every entity one Active equality generation holds, from one scan of its
-/// lane (two for a reader that still unions deployed V3 entries), checking
-/// `deadline` before every row.
-async fn equality_lane_rows(
+/// Every entity one Active range generation holds, from one sequential scan of
+/// its lane's keys, checking `deadline` before every entry.
+pub(crate) async fn range_lane_owners(
     reader: &(impl DbReadOps + Sync),
     handle: &ActiveIndexHandle,
-    compatibility: ReaderStorageCompatibility,
     deadline: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<roaring::RoaringTreemap> {
     let Some(
-        definition @ (ValidatedSecondaryIndexDefinition::NodeEquality { .. }
-        | ValidatedSecondaryIndexDefinition::EdgeEquality { .. }),
+        definition @ (ValidatedSecondaryIndexDefinition::NodeRange { .. }
+        | ValidatedSecondaryIndexDefinition::EdgeRange { .. }),
     ) = handle.secondary_definition()
     else {
         return Err(corruption(
-            "unindexed label rows require an Active equality definition",
+            "range lane scan requires an Active range definition",
         ));
     };
     let scope = handle.scope();
-    let mut held = roaring::RoaringTreemap::new();
-    if definition_uses_equality_bitmap(definition) {
-        #[cfg(any(test, feature = "bench-internals"))]
-        record(ReadKind::Scan);
-        let prefix = IndexKey::data_prefix(
-            scope,
-            ScopedKey::secondary_equality_bitmap_prefix(
-                handle.index_id(),
-                handle.generation(),
-                definition.element_kind(),
-            ),
-        );
-        let mut rows = reader.scan_prefix(&prefix, ..).await?;
-        loop {
-            deadline()?;
-            let Some(row) = rows.next().await? else {
-                break;
-            };
-            let IndexKey::Data {
-                kind: ScopedKey::SecondaryEqualityBitmap(key),
-                ..
-            } = IndexKey::parse_from_slice(scope, &row.key)?
-            else {
-                return Err(corruption(
-                    "equality bitmap lane prefix yielded another key kind",
-                ));
-            };
-            if key.index_id != handle.index_id() || key.generation != handle.generation() {
-                return Err(corruption(
-                    "equality bitmap lane prefix yielded another generation",
-                ));
-            }
-            held |= SecondaryEqualityBitmapValue::decode(&row.value)?.into_ids();
-        }
-        if compatibility != ReaderStorageCompatibility::LegacyEqualityUnion {
-            return Ok(held);
-        }
-    }
-    // Unique owners, and the deployed V3 per-entity entries a legacy reader
-    // still unions, are one entry per entity in the definition's lane.
-    #[cfg(any(test, feature = "bench-internals"))]
-    record(ReadKind::Scan);
     let lane = definition_lane(definition);
     let prefix = IndexKey::data_prefix(
         scope,
         ScopedKey::secondary_lane_prefix(handle.index_id(), handle.generation(), lane),
     );
+    let mut held = roaring::RoaringTreemap::new();
     let mut rows = reader.scan_prefix(&prefix, ..).await?;
     loop {
         deadline()?;
@@ -4810,22 +4771,31 @@ async fn equality_lane_rows(
         } = IndexKey::parse_from_slice(scope, &row.key)?
         else {
             return Err(corruption(
-                "equality entry lane prefix yielded another key kind",
+                "secondary range lane prefix yielded another key kind",
             ));
         };
-        let owner =
-            decode_secondary_entry_value(handle.index_id(), handle.generation(), lane, &row.value)?;
-        if entry
-            .entity_id()
-            .is_some_and(|key_owner| key_owner != owner)
+        if entry.index_id() != handle.index_id()
+            || entry.generation() != handle.generation()
+            || entry.lane() != lane
         {
-            return Err(corruption("equality entry key and value owners disagree"));
+            return Err(corruption(
+                "secondary range entry escaped its exact serving prefix",
+            ));
+        }
+        let Some(owner) = entry.entity_id() else {
+            return Err(corruption("secondary range entry omitted its owner"));
+        };
+        let value_owner =
+            decode_secondary_entry_value(handle.index_id(), handle.generation(), lane, &row.value)?;
+        if owner != value_owner {
+            return Err(corruption(
+                "secondary range entry key/value owners disagree",
+            ));
         }
         held.insert(owner.get());
     }
     Ok(held)
 }
-
 /// The `candidates` whose record carries `label.label` and whose
 /// `label.property` (`None` when missing) passes `accept`.
 ///
@@ -4967,7 +4937,8 @@ async fn authoritative_equality_matches(
 ///
 /// Validation and errors are those of the full row decoder, and both
 /// readers answer on the result exactly as on the complete row. A change to
-/// what they read must change this selection with it.
+/// what they read must change this selection with it, and the wider one
+/// [`authoritative_range_matches`] makes for its residual ranges.
 fn decode_indexed_source(
     definition: &ValidatedSecondaryIndexDefinition,
     bytes: &[u8],
@@ -5023,6 +4994,7 @@ pub(crate) async fn scan_active_range_generation(
         query,
         helix_planner::ir::RangeScanIteration::Forward,
         limit,
+        &[],
         &[],
         &exact::UnobservedRangeScan,
     )
@@ -5186,49 +5158,283 @@ fn secondary_range_query_matches(query: &SecondaryRangeQuery, value: &PropertyVa
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn authoritative_range_matches(
-    reader: &(impl DbReadOps + Sync),
-    scope: DataScope,
+/// A range predicate on another property of a range scan's label, checked on
+/// each scanned row's authoritative record instead of read from its own index.
+///
+/// It admits exactly the rows that property's range index would serve for
+/// `query`: rows whose value the index can encode and `query` admits. A row
+/// without the property, or with a value of another domain, is never admitted.
+///
+/// [Raced](Self::raced), the scan also reads the property's own index in
+/// step with its own, so a scan without a limit reads the records of
+/// whichever of the two ranges ends first, never more.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResidualRange {
+    property: String,
+    direction: StorageRangeIndexDirection,
+    query: Option<SecondaryRangeQuery>,
+    /// The property's own range index, when the scan races it.
+    index: Option<ActiveIndexHandle>,
+}
+
+impl ResidualRange {
+    /// The residual check of `query` on `property`, or `None` when the index
+    /// would serve no row for it: inverted bounds, or bounds it cannot encode
+    /// or order. An oversized bound is the error the index scan reports.
+    pub(crate) fn new(
+        property: String,
+        direction: StorageRangeIndexDirection,
+        query: Option<SecondaryRangeQuery>,
+    ) -> Result<Option<Self>> {
+        let servable = match &query {
+            Some(query) => secondary_range_scan_bounds(direction, query)?.is_some(),
+            None => true,
+        };
+        Ok(servable.then_some(Self {
+            property,
+            direction,
+            query,
+            index: None,
+        }))
+    }
+
+    /// The direction of the property's range index.
+    pub(crate) const fn direction(&self) -> StorageRangeIndexDirection {
+        self.direction
+    }
+
+    /// This check, raced against the scan that makes it on `index`, the
+    /// property's own range index; see [`scan_active_range_generation_ordered`].
+    ///
+    /// An index of another family, property or direction is corruption.
+    pub(crate) fn raced(self, index: ActiveIndexHandle) -> Result<Self> {
+        let Some(
+            definition @ (ValidatedSecondaryIndexDefinition::NodeRange { .. }
+            | ValidatedSecondaryIndexDefinition::EdgeRange { .. }),
+        ) = index.secondary_definition()
+        else {
+            return Err(corruption("a raced range check received a non-range index"));
+        };
+        let direction = match definition.direction() {
+            RangeIndexDirection::Asc => StorageRangeIndexDirection::Asc,
+            RangeIndexDirection::Desc => StorageRangeIndexDirection::Desc,
+        };
+        if definition.property().as_str() != self.property || direction != self.direction {
+            return Err(corruption(
+                "a raced range check received another property's index",
+            ));
+        }
+        Ok(Self {
+            index: Some(index),
+            ..self
+        })
+    }
+
+    /// Whether the first stored value of the property in `properties` is admitted.
+    fn admits(&self, properties: &[Property]) -> bool {
+        properties
+            .iter()
+            .find(|property| property.name == self.property)
+            .is_some_and(|property| {
+                matches!(
+                    project_range_value(&property.value, self.direction),
+                    RangeValueProjection::Indexed(_)
+                ) && self
+                    .query
+                    .as_ref()
+                    .is_none_or(|query| secondary_range_query_matches(query, &property.value))
+            })
+    }
+}
+
+/// An equality on another property of a range scan's label whose value no
+/// equality index holds (a null, or a value the index cannot encode), checked
+/// on each scanned row's authoritative record.
+///
+/// It admits a row whose first stored value of the property equals the value,
+/// a missing property reading as null. Those are the rows a read of the
+/// label's rows outside the equality index admits, without reading them: an
+/// indexed row holds a value the index can encode, which equals neither a
+/// null nor a value the index cannot encode. That rests on writes rejecting
+/// values the index cannot encode, and on parameters arriving with a nonempty
+/// list of datetimes as [`PropertyValue::DateTimeArray`], never as the generic
+/// array that equals it. An empty list arrives as the generic array, which
+/// equals an empty [`PropertyValue::DateTimeArray`]; no write stores one, so
+/// no row holds a value it equals.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResidualEquality {
+    property: String,
+    value: PropertyValue,
+    /// The property's own equality lane, which holds no row the check admits.
+    lane: Option<EqualityLane>,
+}
+
+impl ResidualEquality {
+    /// The residual check that `property` equals `value`, or `None` when an
+    /// equality index holds `value` (an indexed or non-reflexive one), which is
+    /// read from the index instead.
+    pub(crate) fn new(property: &str, value: PropertyValue) -> Option<Self> {
+        match prepare_equality_value(&value) {
+            EqualityValueProjection::Indexed(_) | EqualityValueProjection::NonReflexive => None,
+            EqualityValueProjection::AuthoritativeNull
+            | EqualityValueProjection::Unsupported(_)
+            | EqualityValueProjection::Oversized { .. } => Some(Self {
+                property: property.to_owned(),
+                value,
+                lane: None,
+            }),
+        }
+    }
+
+    /// This check, for a scan that reads `lane`, the property's Active
+    /// equality lane in the scan's own view, to skip the records of rows it
+    /// holds; see [`scan_active_range_generation_ordered`].
+    ///
+    /// A lane of another family or property is corruption.
+    pub(crate) fn skipping_rows_of(self, lane: EqualityLane) -> Result<Self> {
+        let Some(
+            definition @ (ValidatedSecondaryIndexDefinition::NodeEquality { .. }
+            | ValidatedSecondaryIndexDefinition::EdgeEquality { .. }),
+        ) = lane.handle.secondary_definition()
+        else {
+            return Err(corruption(
+                "an equality check received a non-equality index",
+            ));
+        };
+        if definition.property().as_str() != self.property {
+            return Err(corruption(
+                "an equality check received another property's index",
+            ));
+        }
+        Ok(Self {
+            lane: Some(lane),
+            ..self
+        })
+    }
+
+    /// Whether the value is one an equality index rejects on write. Writes and
+    /// backfill reject such a value, so no row of a label whose index on the
+    /// property is Active holds it, and the check admits none of them. A null
+    /// is not one: every row without the property holds it.
+    pub(crate) fn rejected_by_index(&self) -> bool {
+        matches!(
+            prepare_equality_value(&self.value),
+            EqualityValueProjection::Unsupported(_) | EqualityValueProjection::Oversized { .. }
+        )
+    }
+
+    /// Whether the first stored value of the property in `properties` equals
+    /// the value, a missing property reading as null.
+    fn admits(&self, properties: &[Property]) -> bool {
+        properties
+            .iter()
+            .find(|property| property.name == self.property)
+            .map_or(&PropertyValue::Null, |property| &property.value)
+            .eq_value(&self.value)
+    }
+}
+
+/// A check a range scan makes on each row's authoritative record, beside the
+/// scanned property's own.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ResidualCheck {
+    /// A range on another property, which the scan may race.
+    Range(ResidualRange),
+    /// An equality on another property whose value no index holds.
+    Equality(ResidualEquality),
+}
+
+/// What one row's authoritative record says of a range scan's checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordCheck {
+    /// The row belongs to the range and every residual check admits it.
+    Admitted,
+    /// The row fails a check.
+    Rejected {
+        /// The residual checks that are equalities the record fails, by
+        /// position; none when the entry itself is stale.
+        unequal: Vec<usize>,
+    },
+}
+
+impl ResidualCheck {
+    /// The property the check reads.
+    fn property(&self) -> &str {
+        match self {
+            Self::Range(range) => &range.property,
+            Self::Equality(equality) => &equality.property,
+        }
+    }
+
+    /// Whether the record's decoded `properties` pass the check.
+    fn admits(&self, properties: &[Property]) -> bool {
+        match self {
+            Self::Range(range) => range.admits(properties),
+            Self::Equality(equality) => equality.admits(properties),
+        }
+    }
+}
+
+/// Whether an entity's authoritative `record`, `None` when it has none, still
+/// carries `key_value` for the scanned index, matches `query`, and is admitted
+/// by every `residual`, and which equalities reject it when it is not.
+///
+/// The one record answers all of them: only the label, the scanned property
+/// and the residual properties are decoded.
+fn authoritative_range_matches(
     definition: &ValidatedSecondaryIndexDefinition,
-    entity_id: IndexEntityId,
+    record: Option<&Bytes>,
     direction: StorageRangeIndexDirection,
     key_value: &CanonicalRangeValue,
     query: Option<&SecondaryRangeQuery>,
+    residual: &[ResidualCheck],
     progress: &dyn ExactRangeScanProgress,
-) -> Result<bool> {
-    let entity = IndexEntity {
-        kind: definition.element_kind(),
-        id: entity_id,
+) -> Result<RecordCheck> {
+    const STALE: RecordCheck = RecordCheck::Rejected {
+        unequal: Vec::new(),
     };
-    progress.checkpoint()?;
-    progress.authoritative_read();
-    let Some(bytes) = reader
-        .get(authoritative_property_key(scope, entity))
-        .await?
-    else {
-        return Ok(false);
+    let Some(record) = record else {
+        return Ok(STALE);
     };
     progress.authoritative_decode();
-    let properties = decode_indexed_source(definition, &bytes, &mut view::Scratch::new())?;
+    let properties = view::decode_selected(record, &mut view::Scratch::new(), |name| {
+        name == "$label"
+            || name == definition.property().as_str()
+            || residual.iter().any(|residual| residual.property() == name)
+    })?;
     if !properties_match_definition(definition, &properties) {
-        return Ok(false);
+        return Ok(STALE);
     }
     let Some(property) = properties
         .iter()
         .find(|property| property.name == definition.property().as_str())
     else {
-        return Ok(false);
+        return Ok(STALE);
     };
     let RangeValueProjection::Indexed(authoritative) =
         project_range_value(&property.value, direction)
     else {
-        return Ok(false);
+        return Ok(STALE);
     };
     if &authoritative != key_value {
-        return Ok(false);
+        return Ok(STALE);
     }
-    Ok(query.is_none_or(|query| secondary_range_query_matches(query, &property.value)))
+    let unequal = residual
+        .iter()
+        .enumerate()
+        .filter(|(_, residual)| {
+            matches!(residual, ResidualCheck::Equality(_)) && !residual.admits(&properties)
+        })
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>();
+    let admitted = unequal.is_empty()
+        && query.is_none_or(|query| secondary_range_query_matches(query, &property.value))
+        && residual.iter().all(|residual| residual.admits(&properties));
+    Ok(if admitted {
+        RecordCheck::Admitted
+    } else {
+        RecordCheck::Rejected { unequal }
+    })
 }
 
 fn definition_lane(definition: &ValidatedSecondaryIndexDefinition) -> SecondaryEntryLane {
@@ -5596,6 +5802,10 @@ mod tests {
     pub(super) async fn test_db(name: &str) -> Db {
         let db = Db::builder(name, Arc::new(InMemory::new()))
             .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
+            .with_settings(slatedb::Settings {
+                flush_interval: Some(std::time::Duration::from_millis(1)),
+                ..slatedb::Settings::default()
+            })
             .build()
             .await
             .expect("secondary test database opens");
@@ -6214,9 +6424,16 @@ mod tests {
                 vec![20]
             );
             assert_eq!(
-                count_active_range_generation_with_membership(&db, &handle, None, None, &[])
-                    .await
-                    .expect("exact range count succeeds without owner materialization"),
+                count_active_range_generation_with_membership(
+                    &db,
+                    &handle,
+                    None,
+                    None,
+                    &[],
+                    &exact::UnobservedRangeScan
+                )
+                .await
+                .expect("exact range count succeeds without owner materialization"),
                 expected_all.len()
             );
             assert_eq!(
@@ -6226,21 +6443,36 @@ mod tests {
                     None,
                     None,
                     &[&membership, &second_filter],
+                    &exact::UnobservedRangeScan,
                 )
                 .await
                 .expect("exact range count applies membership in encoded order"),
                 1
             );
             assert_eq!(
-                count_active_range_generation_with_membership(&db, &handle, None, Some(0), &[],)
-                    .await
-                    .expect("zero accepted-match threshold performs an empty count"),
+                count_active_range_generation_with_membership(
+                    &db,
+                    &handle,
+                    None,
+                    Some(0),
+                    &[],
+                    &exact::UnobservedRangeScan
+                )
+                .await
+                .expect("zero accepted-match threshold performs an empty count"),
                 0
             );
             assert_eq!(
-                count_active_range_generation_with_membership(&db, &handle, None, Some(2), &[],)
-                    .await
-                    .expect("bounded exact range count stops at its threshold"),
+                count_active_range_generation_with_membership(
+                    &db,
+                    &handle,
+                    None,
+                    Some(2),
+                    &[],
+                    &exact::UnobservedRangeScan
+                )
+                .await
+                .expect("bounded exact range count stops at its threshold"),
                 expected_all.len().min(2)
             );
             assert_eq!(
@@ -16156,17 +16388,16 @@ mod tests {
                 equal.push(id);
             }
             if authoritative_range_matches(
-                &db,
-                scope,
                 &range,
-                entity,
+                db.get(key(id)).await.unwrap().as_ref(),
                 StorageRangeIndexDirection::Asc,
                 &range_a,
                 None,
+                &[],
                 &exact::UnobservedRangeScan,
             )
-            .await
             .unwrap()
+                == RecordCheck::Admitted
             {
                 in_range.push(id);
             }
@@ -16180,16 +16411,14 @@ mod tests {
         ));
         assert!(matches!(
             authoritative_range_matches(
-                &db,
-                scope,
                 &range,
-                corrupt,
+                db.get(key(9)).await.unwrap().as_ref(),
                 StorageRangeIndexDirection::Asc,
                 &range_a,
                 None,
+                &[],
                 &exact::UnobservedRangeScan,
-            )
-            .await,
+            ),
             Err(HelixDbError::Encoding(_))
         ));
         let entity = |id: u64| IndexEntity {
@@ -16240,6 +16469,9 @@ pub(crate) use exact::RangeScanCounters;
 
 #[cfg(test)]
 mod ordered_tests;
+
+#[cfg(test)]
+mod race_tests;
 
 #[cfg(test)]
 mod test_read_counters;

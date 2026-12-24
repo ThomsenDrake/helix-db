@@ -21,6 +21,7 @@ impl<'db> ExecutionContext<'db> {
         key: &catalog::ScopedPropertyDirectionKey,
         range: &ir::IndexRange,
         iteration: ir::RangeScanIteration,
+        residual: &[super::OrderedResidual],
     ) -> Result<crate::index_lifecycle::secondary::OrderedRangeCursor> {
         self.row_memory.iter().for_each(|budget| {
             budget.record_reads(crate::cypher::StorageReadUsage {
@@ -38,20 +39,22 @@ impl<'db> ExecutionContext<'db> {
         if let Some(active) = self.active_write_tx() {
             let handle =
                 active_range_handle_in_view(self, &active.txn, &identity, direction).await?;
-            return crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+            return Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                 &active.txn,
                 handle,
                 query,
                 iteration,
             )
-            .await;
+            .await?
+            .with_residual(residual_in_view(self, &active.txn, residual).await?));
         }
         if let Some(view) = self.request_read_view() {
             let handle = active_range_handle_in_view(self, view, &identity, direction).await?;
-            return crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+            return Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                 view, handle, query, iteration,
             )
-            .await;
+            .await?
+            .with_residual(residual_in_view(self, view, residual).await?));
         }
         outside_request_view!(
             relaxed: {
@@ -60,25 +63,27 @@ impl<'db> ExecutionContext<'db> {
                         let handle =
                             active_range_handle_in_view(self, reader.as_ref(), &identity, direction)
                                 .await?;
-                        crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+                        Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                             reader.as_ref(),
                             handle,
                             query,
                             iteration,
                         )
-                        .await
+                        .await?
+                        .with_residual(residual_in_view(self, reader.as_ref(), residual).await?))
                     }
                     HelixStorage::Writer(writer) => {
                         let handle =
                             active_range_handle_in_view(self, writer.db(), &identity, direction)
                                 .await?;
-                        crate::index_lifecycle::secondary::OrderedRangeCursor::open(
+                        Ok(crate::index_lifecycle::secondary::OrderedRangeCursor::open(
                             writer.db(),
                             handle,
                             query,
                             iteration,
                         )
-                        .await
+                        .await?
+                        .with_residual(residual_in_view(self, writer.db(), residual).await?))
                     }
                 }
             },
@@ -88,25 +93,160 @@ impl<'db> ExecutionContext<'db> {
         )
     }
 
+    /// The next row of `cursor`, whose consumer takes at most `demand` more,
+    /// this one included, or an unknown number.
     pub(in crate::execution::interpreter) async fn next_range_cursor(
         &self,
         cursor: &mut crate::index_lifecycle::secondary::OrderedRangeCursor,
+        demand: Option<core::num::NonZeroUsize>,
     ) -> Result<Option<u64>> {
         if let Some(active) = self.active_write_tx() {
-            return cursor.next(&active.txn, self).await;
+            return cursor.next(&active.txn, demand, self).await;
         }
         if let Some(view) = self.request_read_view() {
-            return cursor.next(view, self).await;
+            return cursor.next(view, demand, self).await;
         }
         outside_request_view!(
             relaxed: {
                 match self.db.storage() {
-                    HelixStorage::Reader(reader) => cursor.next(reader.as_ref(), self).await,
-                    HelixStorage::Writer(writer) => cursor.next(writer.db(), self).await,
+                    HelixStorage::Reader(reader) => cursor.next(reader.as_ref(), demand, self).await,
+                    HelixStorage::Writer(writer) => cursor.next(writer.db(), demand, self).await,
                 }
             },
             closed: Err(HelixDbError::InvariantViolation(
                 "range cursor escaped request read view".into(),
+            )),
+        )
+    }
+
+    pub(in crate::execution::interpreter) async fn range_lane_owners(
+        &self,
+        element: crate::index_lifecycle::IndexElementKind,
+        key: &catalog::ScopedPropertyDirectionKey,
+    ) -> Result<roaring::RoaringTreemap> {
+        self.row_memory.iter().for_each(|budget| {
+            budget.record_reads(crate::cypher::StorageReadUsage {
+                scans: 1,
+                ..Default::default()
+            })
+        });
+        let identity =
+            secondary_range_identity(element, key.label.as_ref(), key.property.as_ref())?;
+        let direction = storage_range_direction(key.direction);
+        let deadline = || self.check_execution_deadline();
+        if let Some(active) = self.active_write_tx() {
+            let handle =
+                active_range_handle_in_view(self, &active.txn, &identity, direction).await?;
+            return crate::index_lifecycle::secondary::range_lane_owners(
+                &active.txn,
+                &handle,
+                &deadline,
+            )
+            .await;
+        }
+        if let Some(view) = self.request_read_view() {
+            let handle = active_range_handle_in_view(self, view, &identity, direction).await?;
+            return crate::index_lifecycle::secondary::range_lane_owners(view, &handle, &deadline)
+                .await;
+        }
+        outside_request_view!(
+            relaxed: {
+                match self.db.storage() {
+                    HelixStorage::Reader(reader) => {
+                        let handle =
+                            active_range_handle_in_view(self, reader.as_ref(), &identity, direction)
+                                .await?;
+                        crate::index_lifecycle::secondary::range_lane_owners(
+                            reader.as_ref(),
+                            &handle,
+                            &deadline,
+                        )
+                        .await
+                    }
+                    HelixStorage::Writer(writer) => {
+                        let handle =
+                            active_range_handle_in_view(self, writer.db(), &identity, direction)
+                                .await?;
+                        crate::index_lifecycle::secondary::range_lane_owners(
+                            writer.db(),
+                            &handle,
+                            &deadline,
+                        )
+                        .await
+                    }
+                }
+            },
+            closed: Err(HelixDbError::InvariantViolation(
+                "range lane scan escaped request read view".into(),
+            )),
+        )
+    }
+
+    pub(in crate::execution::interpreter) async fn verify_missing_property_candidates(
+        &self,
+        element: crate::index_lifecycle::IndexElementKind,
+        key: &catalog::ScopedPropertyDirectionKey,
+        candidates: roaring::RoaringTreemap,
+    ) -> Result<crate::query_resources::bitmap::Bitmap> {
+        let label = crate::index_lifecycle::secondary::UnindexedLabel {
+            scope: self.tenant_scope,
+            kind: element,
+            label: key.label.as_ref(),
+            property: key.property.as_ref(),
+        };
+        let deadline = || self.check_execution_deadline();
+        let budget = self.row_memory.as_ref();
+        if let Some(active) = self.active_write_tx() {
+            return crate::index_lifecycle::secondary::verified_unindexed_rows(
+                &active.txn,
+                label,
+                candidates,
+                |value| value.is_none(),
+                &deadline,
+                budget,
+            )
+            .await;
+        }
+        if let Some(view) = self.request_read_view() {
+            return crate::index_lifecycle::secondary::verified_unindexed_rows(
+                view,
+                label,
+                candidates,
+                |value| value.is_none(),
+                &deadline,
+                budget,
+            )
+            .await;
+        }
+        outside_request_view!(
+            relaxed: {
+                match self.db.storage() {
+                    HelixStorage::Reader(reader) => {
+                        crate::index_lifecycle::secondary::verified_unindexed_rows(
+                            reader.as_ref(),
+                            label,
+                            candidates,
+                            |value| value.is_none(),
+                            &deadline,
+                            budget,
+                        )
+                        .await
+                    }
+                    HelixStorage::Writer(writer) => {
+                        crate::index_lifecycle::secondary::verified_unindexed_rows(
+                            writer.db(),
+                            label,
+                            candidates,
+                            |value| value.is_none(),
+                            &deadline,
+                            budget,
+                        )
+                        .await
+                    }
+                }
+            },
+            closed: Err(HelixDbError::InvariantViolation(
+                "missing-property verification escaped request read view".into(),
             )),
         )
     }
@@ -192,6 +332,7 @@ impl<'db> ExecutionContext<'db> {
             range,
             ir::RangeScanIteration::Forward,
             &[],
+            &[],
             limit,
         )
         .await
@@ -209,11 +350,13 @@ impl<'db> ExecutionContext<'db> {
             range,
             ir::RangeScanIteration::Forward,
             &[],
+            &[],
             limit,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::execution::interpreter) async fn range_index_ids(
         &self,
         element_kind: crate::index_lifecycle::IndexElementKind,
@@ -221,6 +364,7 @@ impl<'db> ExecutionContext<'db> {
         range: &ir::IndexRange,
         iteration: ir::RangeScanIteration,
         membership: &[&roaring::RoaringTreemap],
+        residual: &[super::OrderedResidual],
         limit: Option<properties::PositiveUsize>,
     ) -> Result<Vec<u64>> {
         self.check_execution_deadline()?;
@@ -242,13 +386,14 @@ impl<'db> ExecutionContext<'db> {
                 direction,
                 iteration,
                 membership,
+                residual,
                 limit,
             )
             .await;
         }
         if let Some(view) = self.request_read_view() {
             return scan_managed_range_in_view(
-                self, view, &identity, query, direction, iteration, membership, limit,
+                self, view, &identity, query, direction, iteration, membership, residual, limit,
             )
             .await;
         }
@@ -264,6 +409,7 @@ impl<'db> ExecutionContext<'db> {
                             direction,
                             iteration,
                             membership,
+                            residual,
                             limit,
                         )
                         .await
@@ -277,6 +423,7 @@ impl<'db> ExecutionContext<'db> {
                             direction,
                             iteration,
                             membership,
+                            residual,
                             limit,
                         )
                         .await
@@ -296,13 +443,33 @@ impl<'db> ExecutionContext<'db> {
             )),
         )
     }
+
+    /// The check of `range` on `key`'s property made on another range scan's
+    /// records, or `None` when that property's range index would serve no row.
+    ///
+    /// The property's own index is not read, so its lifecycle state does not
+    /// matter: the check reads the authoritative record it would be built from.
+    pub(in crate::execution::interpreter) fn residual_range(
+        &self,
+        key: &catalog::ScopedPropertyDirectionKey,
+        range: &ir::IndexRange,
+    ) -> Result<Option<crate::index_lifecycle::secondary::ResidualRange>> {
+        crate::index_lifecycle::secondary::ResidualRange::new(
+            key.property.as_ref().to_owned(),
+            storage_range_direction(key.direction),
+            match range_query(self, range)? {
+                OwnedRangeQuery::All => None,
+                OwnedRangeQuery::Bounded(query) => Some(query),
+            },
+        )
+    }
 }
 
 /// Constructs the direction-independent identity for one range index.
 ///
 /// Direction remains part of the validated definition carried by the Active
 /// handle and is checked against the planner request before physical I/O.
-fn secondary_range_identity(
+pub(in crate::execution::interpreter) fn secondary_range_identity(
     element_kind: crate::index_lifecycle::IndexElementKind,
     label: &str,
     property: &str,
@@ -327,14 +494,49 @@ async fn scan_managed_range_in_view(
     requested_direction: StorageRangeIndexDirection,
     iteration: ir::RangeScanIteration,
     membership: &[&roaring::RoaringTreemap],
+    residual: &[super::OrderedResidual],
     limit: Option<usize>,
 ) -> Result<Vec<u64>> {
     let active =
         active_range_handle_in_view(context, reader, identity, requested_direction).await?;
+    let residual = residual_in_view(context, reader, residual).await?;
     crate::index_lifecycle::secondary::scan_active_range_generation_ordered(
-        reader, &active, query, iteration, limit, membership, context,
+        reader, &active, query, iteration, limit, membership, &residual, context,
     )
     .await
+}
+
+/// The checks of `residual`, each raced range on its index's Active handle in
+/// `reader`, the view the driver scan reads.
+async fn residual_in_view(
+    context: &ExecutionContext<'_>,
+    reader: &(impl DbReadOps + Send + Sync),
+    residual: &[super::OrderedResidual],
+) -> Result<Vec<crate::index_lifecycle::secondary::ResidualCheck>> {
+    use crate::index_lifecycle::secondary;
+    use futures::{StreamExt, TryStreamExt};
+    futures::stream::iter(residual)
+        .then(|residual| async move {
+            match residual {
+                super::OrderedResidual::Equality(equality) => {
+                    Ok(secondary::ResidualCheck::Equality(equality.clone()))
+                }
+                super::OrderedResidual::Range { range, raced: None } => Ok(
+                    secondary::ResidualCheck::Range(secondary::ResidualRange::clone(range)),
+                ),
+                super::OrderedResidual::Range {
+                    range,
+                    raced: Some(identity),
+                } => secondary::ResidualRange::clone(range)
+                    .raced(
+                        active_range_handle_in_view(context, reader, identity, range.direction())
+                            .await?,
+                    )
+                    .map(secondary::ResidualCheck::Range),
+            }
+        })
+        .try_collect()
+        .await
 }
 
 async fn active_range_handle_in_view(
@@ -401,6 +603,7 @@ async fn count_range_with_membership_in_view(
         managed_query,
         limit,
         membership,
+        context,
     )
     .await
 }
@@ -479,8 +682,14 @@ impl crate::index_lifecycle::secondary::ExactRangeScanProgress for ExecutionCont
     fn checkpoint(&self) -> Result<()> {
         self.check_execution_deadline()
     }
-    // A Cypher request reports each index entry as a scanned row and each
-    // authoritative verification as a point read.
+    fn budget(&self) -> Option<&crate::query_resources::Budget> {
+        self.row_memory.as_ref()
+    }
+    fn shared_reads(&self) -> Option<&crate::query_resources::shared_reads::SharedIndexReads> {
+        Some(&self.shared_index_reads)
+    }
+    // A Cypher request reports each index entry as a scanned row, and the
+    // records read to verify entries as a point read or one multi-get.
     fn entry_visited(&self) {
         #[cfg(test)]
         self.range_reads.entry_visited();
@@ -492,15 +701,22 @@ impl crate::index_lifecycle::secondary::ExactRangeScanProgress for ExecutionCont
             ..Default::default()
         });
     }
-    fn authoritative_read(&self) {
+    fn authoritative_reads(&self, records: usize) {
         #[cfg(test)]
-        self.range_reads.authoritative_read();
+        self.range_reads.authoritative_reads(records);
         let Some(budget) = &self.row_memory else {
             return;
         };
-        budget.record_reads(crate::cypher::StorageReadUsage {
-            point_gets: 1,
-            ..Default::default()
+        budget.record_reads(match records {
+            1 => crate::cypher::StorageReadUsage {
+                point_gets: 1,
+                ..Default::default()
+            },
+            _ => crate::cypher::StorageReadUsage {
+                multi_get_batches: 1,
+                multi_get_keys: records,
+                ..Default::default()
+            },
         });
     }
     #[cfg(test)]

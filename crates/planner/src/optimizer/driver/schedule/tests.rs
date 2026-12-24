@@ -160,6 +160,14 @@ fn stream_op(kind: logical::StreamPipelineOpKind) -> logical::StreamPipelineOp {
                 k: ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN),
             }),
         },
+        logical::StreamPipelineOpKind::HybridSearch => {
+            let one = || ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN);
+            logical::StreamPipelineOp::HybridSearch {
+                plan: Box::new(ir::RestrictedHybridSearchPlan::Nodes(
+                    ir::HybridSearchPlan::doc_for_tests(one(), one(), one()),
+                )),
+            }
+        }
         logical::StreamPipelineOpKind::Grep => logical::StreamPipelineOp::Grep {
             plan: Box::new(
                 ir::GrepPlan::new(
@@ -221,25 +229,6 @@ fn access_source_expr(source: ir::NodeAccessPlan) -> logical::LogicalExpr {
     logical::LogicalExpr::AccessPath(logical::AccessPath::Node(logical::NodeAccessPath::new(
         ir::NodeAccessSourcePlan::from_unfiltered(source),
     )))
-}
-
-fn root_branch_expr(input: logical::LogicalExpr) -> logical::LogicalExpr {
-    logical::LogicalExpr::RootBranch(logical::RootBranch::new(
-        input,
-        ir::BranchPlan::Optional(Box::new(access_source_expr(ir::NodeAccessPlan::AllScan))),
-    ))
-}
-
-fn root_repeat_expr(input: logical::LogicalExpr) -> logical::LogicalExpr {
-    logical::LogicalExpr::RootRepeat(logical::RootRepeat::new(
-        input,
-        ir::RepeatPlan {
-            body: Box::new(access_source_expr(ir::NodeAccessPlan::AllScan)),
-            stop: ir::RepeatStopPlan::MaxDepthOnly,
-            emit: ir::RepeatEmitPlan::None,
-            max_depth: std::num::NonZeroUsize::new(2).unwrap(),
-        },
-    ))
 }
 
 fn node_source(source: ir::NodeAccessPlan) -> ir::NodeAccessSourcePlan {
@@ -711,7 +700,7 @@ fn rule_schedule_routes_access_window_rewrite_candidates() {
     assert_eq!(
         rule_ids(schedule.rules_for_expr(&access_window_expr(
             ir::NodeAccessPlan::PointIds { ids: point_ids },
-            logical::AccessWindowRange::new(1, Some(2)).unwrap(),
+            logical::AccessWindowRange::new(2, Some(3)).unwrap(),
         ))),
         ["any", "rewrite", "window_broad"]
     );
@@ -794,12 +783,19 @@ fn rule_schedule_routes_access_order_feature_candidates() {
 
     assert_eq!(
         rule_ids(schedule.rules_for_expr(&access_order_expr(
+            ir::NodeAccessPlan::AllScan,
+            order_keys("age", helix_ast::traversal::Order::Asc),
+        ))),
+        ["any", "order_broad"]
+    );
+    assert_eq!(
+        rule_ids(schedule.rules_for_expr(&access_order_expr(
             ir::NodeAccessPlan::LabelScan {
                 label: ir::NonEmptyString::new("User").unwrap(),
             },
             order_keys("age", helix_ast::traversal::Order::Asc),
         ))),
-        ["any", "order_broad"]
+        ["any", "elision", "order_broad"]
     );
     assert_eq!(
         rule_ids(schedule.rules_for_expr(&access_order_expr(
@@ -839,8 +835,18 @@ fn rule_schedule_routes_access_distinct_noop_candidates() {
     let point_ids =
         ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one_and_rest(7, vec![9])).unwrap();
 
+    // Scans can be duplicate-free, so the no-op rule runs over them; runtime
+    // inputs may repeat IDs and skip it.
     assert_eq!(
         rule_ids(schedule.rules_for_expr(&access_distinct_expr(ir::NodeAccessPlan::AllScan))),
+        ["any", "noop", "distinct_broad"]
+    );
+    assert_eq!(
+        rule_ids(
+            schedule.rules_for_expr(&access_distinct_expr(ir::NodeAccessPlan::FromParam {
+                param: ir::NonEmptyString::new("ids").unwrap(),
+            }))
+        ),
         ["any", "distinct_broad"]
     );
     assert_eq!(
@@ -850,58 +856,6 @@ fn rule_schedule_routes_access_distinct_noop_candidates() {
             }))
         ),
         ["any", "noop", "distinct_broad"]
-    );
-}
-
-#[test]
-fn rule_schedule_routes_root_control_flow_by_empty_input() {
-    let any = TestRule::new("any", rules::RuleApplicability::Any);
-    let empty = TestRule::new(
-        "empty",
-        rules::RuleApplicability::root_control_flow_empty_input_candidate(),
-    );
-    let branch_impl = TestRule::new(
-        "branch_impl",
-        rules::RuleApplicability::root_branch_implementation_candidate(),
-    );
-    let repeat_impl = TestRule::new(
-        "repeat_impl",
-        rules::RuleApplicability::root_repeat_implementation_candidate(),
-    );
-    let branch_broad = TestRule::new(
-        "branch_broad",
-        rules::RuleApplicability::only(logical::LogicalExprKind::RootBranch),
-    );
-    let repeat_broad = TestRule::new(
-        "repeat_broad",
-        rules::RuleApplicability::only(logical::LogicalExprKind::RootRepeat),
-    );
-    let schedule = schedule(vec![
-        &any,
-        &empty,
-        &branch_impl,
-        &repeat_impl,
-        &branch_broad,
-        &repeat_broad,
-    ]);
-    let empty_input = access_source_expr(ir::NodeAccessPlan::Empty);
-    let non_empty_input = access_source_expr(ir::NodeAccessPlan::AllScan);
-
-    assert_eq!(
-        rule_ids(schedule.rules_for_expr(&root_branch_expr(empty_input.clone()))),
-        ["any", "empty", "branch_broad"]
-    );
-    assert_eq!(
-        rule_ids(schedule.rules_for_expr(&root_branch_expr(non_empty_input.clone()))),
-        ["any", "branch_impl", "branch_broad"]
-    );
-    assert_eq!(
-        rule_ids(schedule.rules_for_expr(&root_repeat_expr(empty_input))),
-        ["any", "empty", "repeat_broad"]
-    );
-    assert_eq!(
-        rule_ids(schedule.rules_for_expr(&root_repeat_expr(non_empty_input))),
-        ["any", "repeat_impl", "repeat_broad"]
     );
 }
 

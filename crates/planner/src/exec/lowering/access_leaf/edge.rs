@@ -25,6 +25,12 @@ pub(in crate::exec) enum SimpleEdgeAccessLeaf<'a> {
         range: &'a ir::IndexRange,
         iteration: &'a ir::RangeScanIteration,
     },
+    OrderedRange {
+        index: &'a catalog::EdgeRangeIndexMeta,
+        key: &'a catalog::ScopedPropertyDirectionKey,
+        iteration: &'a ir::RangeScanIteration,
+        scope: &'a ir::EdgeAccessSourcePlan,
+    },
     VectorSearch {
         key: &'a catalog::EdgeSearchIndexKey,
         index: &'a ir::SearchIndexPlan,
@@ -36,6 +42,9 @@ pub(in crate::exec) enum SimpleEdgeAccessLeaf<'a> {
         index: &'a ir::SearchIndexPlan,
         query_text: &'a ir::TextQueryInputPlan,
         k: &'a ir::SearchLimitPlan,
+    },
+    HybridSearch {
+        plan: &'a ir::HybridSearchPlan,
     },
 }
 
@@ -63,6 +72,17 @@ impl<'a> TryFrom<&'a ir::EdgeAccessPlan> for SimpleEdgeAccessLeaf<'a> {
                 range,
                 iteration,
             }),
+            ir::EdgeAccessPlan::OrderedRange {
+                index,
+                key,
+                iteration,
+                scope,
+            } => Ok(Self::OrderedRange {
+                index,
+                key,
+                iteration,
+                scope,
+            }),
             ir::EdgeAccessPlan::VectorSearch {
                 key,
                 index,
@@ -85,6 +105,7 @@ impl<'a> TryFrom<&'a ir::EdgeAccessPlan> for SimpleEdgeAccessLeaf<'a> {
                 query_text,
                 k,
             }),
+            ir::EdgeAccessPlan::HybridSearch { plan } => Ok(Self::HybridSearch { plan }),
             ir::EdgeAccessPlan::PointIds { .. }
             | ir::EdgeAccessPlan::Intersect(_)
             | ir::EdgeAccessPlan::Union(_)
@@ -126,6 +147,17 @@ pub(in crate::exec) fn edge_exec_access(plan: SimpleEdgeAccessLeaf<'_>) -> ExecE
             key: key.clone(),
             range: range.clone(),
         },
+        SimpleEdgeAccessLeaf::OrderedRange {
+            index,
+            key,
+            iteration,
+            scope,
+        } => ExecEdgeAccessPlan::OrderedRange {
+            iteration: *iteration,
+            index: index.clone(),
+            key: key.clone(),
+            scope: crate::exec::ExecEdgeOrderedRangeScope::of(scope.as_ref()),
+        },
         SimpleEdgeAccessLeaf::VectorSearch {
             key,
             index,
@@ -147,6 +179,9 @@ pub(in crate::exec) fn edge_exec_access(plan: SimpleEdgeAccessLeaf<'_>) -> ExecE
             index: index.clone(),
             query_text: query_text.clone(),
             k: k.clone(),
+        },
+        SimpleEdgeAccessLeaf::HybridSearch { plan } => ExecEdgeAccessPlan::HybridSearch {
+            plan: Box::new(plan.clone()),
         },
     }
 }

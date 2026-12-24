@@ -243,7 +243,9 @@ impl<'a> IdSetVectorSearch<'a> {
             | exec::ExecNodeAccessPlan::RangeIndex { .. }
             | exec::ExecNodeAccessPlan::VectorSearch { .. }
             | exec::ExecNodeAccessPlan::TextSearch { .. }
-            | exec::ExecNodeAccessPlan::Substring { .. } => return None,
+            | exec::ExecNodeAccessPlan::HybridSearch { .. }
+            | exec::ExecNodeAccessPlan::Substring { .. }
+            | exec::ExecNodeAccessPlan::OrderedRange { .. } => return None,
         };
         Some(Self {
             set,
