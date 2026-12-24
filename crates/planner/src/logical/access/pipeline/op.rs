@@ -65,6 +65,12 @@ pub enum StreamPipelineOp {
         /// Node- or edge-bound search plan.
         plan: Box<ir::RestrictedTextSearchPlan>,
     },
+    /// Reciprocal rank fusion of one vector and one BM25 ranking, both
+    /// restricted to the exact current stream.
+    HybridSearch {
+        /// Node- or edge-bound hybrid search plan.
+        plan: Box<ir::RestrictedHybridSearchPlan>,
+    },
     /// Row-preserving exact-text or regex filter that annotates kept rows
     /// with `$match_count` and `$matches`.
     Grep {
@@ -109,6 +115,8 @@ pub enum StreamPipelineOpKind {
     VectorSearch,
     /// `StreamPipelineOp::TextSearch`.
     TextSearch,
+    /// `StreamPipelineOp::HybridSearch`.
+    HybridSearch,
     /// `StreamPipelineOp::Grep`.
     Grep,
     /// `StreamPipelineOp::Variable`.
@@ -121,7 +129,7 @@ pub enum StreamPipelineOpKind {
 
 impl StreamPipelineOpKind {
     /// All stream-pipeline operator families.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Filter,
         Self::IndexMembership,
         Self::Window,
@@ -132,6 +140,7 @@ impl StreamPipelineOpKind {
         Self::Expand,
         Self::VectorSearch,
         Self::TextSearch,
+        Self::HybridSearch,
         Self::Grep,
         Self::Variable,
         Self::VariableWrite,
@@ -153,6 +162,7 @@ impl StreamPipelineOp {
             Self::Expand { .. } => StreamPipelineOpKind::Expand,
             Self::VectorSearch { .. } => StreamPipelineOpKind::VectorSearch,
             Self::TextSearch { .. } => StreamPipelineOpKind::TextSearch,
+            Self::HybridSearch { .. } => StreamPipelineOpKind::HybridSearch,
             Self::Grep { .. } => StreamPipelineOpKind::Grep,
             Self::Variable { .. } => StreamPipelineOpKind::Variable,
             Self::VariableWrite { .. } => StreamPipelineOpKind::VariableWrite,
@@ -165,9 +175,10 @@ impl StreamPipelineOp {
         match self {
             // Grep adds row annotations a later filter may read, so filters
             // must not commute across it.
-            Self::VectorSearch { .. } | Self::TextSearch { .. } | Self::Grep { .. } => {
-                properties::EffectKind::OrderSensitive
-            }
+            Self::VectorSearch { .. }
+            | Self::TextSearch { .. }
+            | Self::HybridSearch { .. }
+            | Self::Grep { .. } => properties::EffectKind::OrderSensitive,
             Self::VariableWrite { .. } => properties::EffectKind::Barrier,
             Self::Filter { .. }
             | Self::IndexMembership { .. }
@@ -181,6 +192,135 @@ impl StreamPipelineOp {
             | Self::Distinct => properties::EffectKind::Pure,
         }
     }
+
+    /// Whether a count takes this operator into its window when only such
+    /// operators follow it: a window, `limit`, `skip` or `range` cuts the
+    /// rows to a number of them, and `orderBy` keeps them all, so the order
+    /// they arrive in does not change how many are counted. The count
+    /// terminal and the count rule read a pipeline's trailing window from
+    /// this alone, so they agree on where it starts.
+    ///
+    /// ```
+    /// use helix_planner::ir::StreamBoundPlan;
+    /// use helix_planner::logical::StreamPipelineOp;
+    ///
+    /// let limit = StreamPipelineOp::Limit {
+    ///     count: StreamBoundPlan::Literal(2),
+    /// };
+    /// assert!(limit.ends_as_count_window());
+    /// assert!(!StreamPipelineOp::Distinct.ends_as_count_window());
+    /// ```
+    pub const fn ends_as_count_window(&self) -> bool {
+        match self {
+            Self::Window { .. }
+            | Self::Limit { .. }
+            | Self::Skip { .. }
+            | Self::Range { .. }
+            | Self::Order { .. } => true,
+            Self::Filter { .. }
+            | Self::IndexMembership { .. }
+            | Self::Expand { .. }
+            | Self::VectorSearch { .. }
+            | Self::TextSearch { .. }
+            | Self::HybridSearch { .. }
+            | Self::Grep { .. }
+            | Self::Variable { .. }
+            | Self::VariableWrite { .. }
+            | Self::Distinct => false,
+        }
+    }
+
+    /// What this operator does to the rows that reach it.
+    ///
+    /// Rewrites that move an operator across another, such as a filter
+    /// hoisted towards the source or an order satisfied by the access path,
+    /// decide from this alone, so they agree on which steps they can see
+    /// through.
+    ///
+    /// ```
+    /// use helix_planner::ir::NonEmptyString;
+    /// use helix_planner::logical::{PureStreamVariableOp, StreamPipelineOp, StreamRowEffect};
+    ///
+    /// let bind = StreamPipelineOp::Variable {
+    ///     op: PureStreamVariableOp::Bind(NonEmptyString::new("u").unwrap()),
+    /// };
+    /// assert_eq!(StreamPipelineOp::Distinct.row_effect(), StreamRowEffect::Deduplicates);
+    /// assert_eq!(bind.row_effect(), StreamRowEffect::Binds);
+    /// ```
+    pub const fn row_effect(&self) -> StreamRowEffect {
+        match self {
+            Self::Filter { .. } | Self::IndexMembership { .. } => StreamRowEffect::Retains,
+            Self::Variable { op } => match op {
+                PureStreamVariableOp::Within(_) | PureStreamVariableOp::Without(_) => {
+                    StreamRowEffect::Retains
+                }
+                PureStreamVariableOp::Bind(_) => StreamRowEffect::Binds,
+                PureStreamVariableOp::Select(_) | PureStreamVariableOp::Inject(_) => {
+                    StreamRowEffect::Opaque
+                }
+            },
+            Self::Distinct => StreamRowEffect::Deduplicates,
+            Self::Order { .. } => StreamRowEffect::Reorders,
+            // Windows depend on position, expansions change the element,
+            // searches rank and annotate rows, grep annotates them, and
+            // `as`/`store` capture the stream at this point.
+            Self::Window { .. }
+            | Self::Limit { .. }
+            | Self::Skip { .. }
+            | Self::Range { .. }
+            | Self::Expand { .. }
+            | Self::VectorSearch { .. }
+            | Self::TextSearch { .. }
+            | Self::HybridSearch { .. }
+            | Self::Grep { .. }
+            | Self::VariableWrite { .. } => StreamRowEffect::Opaque,
+        }
+    }
+
+    /// Whether a filter on `predicate` written directly after this operator
+    /// keeps exactly the same rows, in the same order, when it runs first.
+    ///
+    /// True across a reorder (the executor's sort is stable and a predicate
+    /// reads one row), across a binding (a predicate cannot read bindings),
+    /// and across a distinct when the predicate reads no row annotation, so
+    /// every row of one element gets the same answer. A filter never crosses
+    /// another filtering step: it merges with a plain filter there instead.
+    ///
+    /// ```
+    /// use helix_ast::expr::Predicate;
+    /// use helix_planner::ir::PredicatePlan;
+    /// use helix_planner::logical::StreamPipelineOp;
+    ///
+    /// let tenant = PredicatePlan::new(Predicate::eq("tenant", "a")).unwrap();
+    /// let score = PredicatePlan::new(Predicate::gt("$score", 1.0)).unwrap();
+    /// assert!(StreamPipelineOp::Distinct.filter_runs_first(&tenant));
+    /// assert!(!StreamPipelineOp::Distinct.filter_runs_first(&score));
+    /// ```
+    pub fn filter_runs_first(&self, predicate: &ir::PredicatePlan) -> bool {
+        match self.row_effect() {
+            StreamRowEffect::Reorders | StreamRowEffect::Binds => true,
+            StreamRowEffect::Deduplicates => !predicate.reads_row_annotation(),
+            StreamRowEffect::Retains | StreamRowEffect::Opaque => false,
+        }
+    }
+}
+
+/// What a stream operator does to the rows that reach it; see
+/// [`StreamPipelineOp::row_effect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRowEffect {
+    /// Keeps or drops each row on its own, in input order: filters, index
+    /// membership, `within` and `without`.
+    Retains,
+    /// Passes every row through in order, adding a row binding that no
+    /// predicate can read: `bind`.
+    Binds,
+    /// Keeps the first row of each element, in input order: `dedup`.
+    Deduplicates,
+    /// Keeps every row and sorts them: `orderBy`.
+    Reorders,
+    /// Anything a moved operator cannot see through.
+    Opaque,
 }
 
 #[cfg(test)]
@@ -258,6 +398,7 @@ mod tests {
                 }),
             },
             variants_text_search(),
+            variants_hybrid_search(),
             StreamPipelineOp::Grep {
                 plan: Box::new(
                     ir::GrepPlan::new(
@@ -278,9 +419,58 @@ mod tests {
             StreamPipelineOp::Distinct,
         ];
 
+        let effects = variants.clone().map(|op| op.row_effect());
         let kinds = variants.map(|op| op.kind());
 
         assert_eq!(kinds, StreamPipelineOpKind::ALL);
+        assert_eq!(
+            effects,
+            [
+                StreamRowEffect::Retains,
+                StreamRowEffect::Retains,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Reorders,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Binds,
+                StreamRowEffect::Opaque,
+                StreamRowEffect::Deduplicates,
+            ]
+        );
+    }
+
+    #[test]
+    fn variable_row_effects_split_set_filters_from_stream_replacements() {
+        let effect = |op| StreamPipelineOp::Variable { op }.row_effect();
+        assert_eq!(
+            effect(PureStreamVariableOp::Within(variable("v"))),
+            StreamRowEffect::Retains
+        );
+        assert_eq!(
+            effect(PureStreamVariableOp::Without(variable("v"))),
+            StreamRowEffect::Retains
+        );
+        assert_eq!(
+            effect(PureStreamVariableOp::Select(variable("v"))),
+            StreamRowEffect::Opaque
+        );
+        assert_eq!(
+            effect(PureStreamVariableOp::Inject(variable("v"))),
+            StreamRowEffect::Opaque
+        );
+        assert_eq!(
+            StreamPipelineOp::VariableWrite {
+                op: StreamVariableWriteOp::As(variable("v")),
+            }
+            .row_effect(),
+            StreamRowEffect::Opaque
+        );
     }
 
     #[test]
@@ -304,6 +494,10 @@ mod tests {
         );
         assert_eq!(
             variants_text_search().effect(),
+            properties::EffectKind::OrderSensitive
+        );
+        assert_eq!(
+            variants_hybrid_search().effect(),
             properties::EffectKind::OrderSensitive
         );
         assert_eq!(
@@ -346,6 +540,15 @@ mod tests {
                 .unwrap(),
                 k: ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN),
             }),
+        }
+    }
+
+    fn variants_hybrid_search() -> StreamPipelineOp {
+        let limit = || ir::SearchLimitPlan::Literal(std::num::NonZeroUsize::MIN);
+        StreamPipelineOp::HybridSearch {
+            plan: Box::new(ir::RestrictedHybridSearchPlan::Nodes(
+                ir::HybridSearchPlan::doc_for_tests(limit(), limit(), limit()),
+            )),
         }
     }
 }

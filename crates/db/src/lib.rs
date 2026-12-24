@@ -23,6 +23,7 @@ mod allocation_testing;
 #[cfg(test)]
 mod test_isolation;
 
+pub mod backup;
 mod batch_reads;
 #[cfg(feature = "async-index-benchmark")]
 #[doc(hidden)]
@@ -45,6 +46,7 @@ mod merge_operator;
 #[cfg(any(test, feature = "index-lifecycle-testing"))]
 pub mod migration_parity;
 pub mod migrations;
+pub mod object_store_check;
 mod query_resources;
 pub mod query_service;
 mod runtime_dependencies;
@@ -434,6 +436,94 @@ pub enum HelixDbSource {
         /// The bucket and the service that holds it.
         bucket: ObjectStorageBucket,
     },
+    /// An object store the caller built: its own credentials, a wrapper, or a
+    /// test store.
+    ///
+    /// Writers advance GC boundary files as their settings say, so the store
+    /// must support conditional overwrites (`PutMode::Update`), as S3, GCS,
+    /// Azure and the in-memory store do. Opens get the general runtime
+    /// defaults, as [`Self::ObjectStorage`] does.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use db::{HelixDB, HelixDbSource};
+    /// use slatedb::object_store::{memory::InMemory, ObjectStore};
+    ///
+    /// # tokio_test::block_on(async {
+    /// let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    /// let source = || HelixDbSource::ObjectStore {
+    ///     database: "db".to_string(),
+    ///     store: Arc::clone(&store),
+    /// };
+    /// let writer = HelixDB::open(source()).await.unwrap();
+    /// writer.close().await.unwrap();
+    /// // The database lives in the caller's store, where a second handle finds it.
+    /// let reader = HelixDB::open_reader(source()).await.unwrap();
+    /// reader.close().await.unwrap();
+    /// assert!(source().telemetry_deployment_id().is_none());
+    /// # });
+    /// ```
+    ObjectStore {
+        /// Logical database path inside the store.
+        database: String,
+        /// The store that holds the database.
+        store: Arc<dyn ObjectStore>,
+    },
+}
+
+/// Reads the writer epoch a database's newest manifest records, without
+/// opening a handle, through one object store built by
+/// [`HelixDbSource::stored_writer_epoch_reader`].
+///
+/// Each [`Self::read`] is one LIST of the manifest directory and one GET. It
+/// writes nothing, takes no fence and starts no background task, so it is safe
+/// beside a live writer and on storage that needs a writer migration before a
+/// handle can open.
+pub struct StoredWriterEpochReader(slatedb::admin::Admin);
+
+impl std::fmt::Debug for StoredWriterEpochReader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StoredWriterEpochReader")
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoredWriterEpochReader {
+    /// The writer epoch of the newest manifest; `None` until a writer first
+    /// opens the database.
+    ///
+    /// Epochs only grow, and a writer may open right after the read, so the
+    /// answer is a lower bound on the current epoch.
+    ///
+    /// ```
+    /// use db::HelixDbSource;
+    ///
+    /// # tokio_test::block_on(async {
+    /// let root = tempfile::tempdir().unwrap();
+    /// let reader = HelixDbSource::Disk {
+    ///     root: root.path().to_path_buf(),
+    ///     database: "db".to_string(),
+    /// }
+    /// .stored_writer_epoch_reader()
+    /// .unwrap();
+    /// // Reading creates nothing, so fresh storage stays fresh.
+    /// assert_eq!(reader.read().await.unwrap(), None);
+    /// assert_eq!(reader.read().await.unwrap(), None);
+    /// assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    /// # });
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The store refuses a request with a permanent error. `SlateDB` retries
+    /// transient store errors without limit, so against a store that never
+    /// recovers the call never returns: callers bound it with a timeout.
+    pub async fn read(&self) -> Result<Option<NonZeroU64>> {
+        let manifest = self.0.read_manifest(None).await?;
+        Ok(manifest.and_then(|manifest| NonZeroU64::new(manifest.writer_epoch())))
+    }
 }
 
 /// The bucket an [`HelixDbSource::ObjectStorage`] database lives in, and the
@@ -541,7 +631,10 @@ impl HelixDbSource {
                     ))
                 }
             },
-            Self::InMemory { .. } | Self::InMemoryToken { .. } | Self::Disk { .. } => None,
+            Self::InMemory { .. }
+            | Self::InMemoryToken { .. }
+            | Self::Disk { .. }
+            | Self::ObjectStore { .. } => None,
         }
     }
 
@@ -556,8 +649,55 @@ impl HelixDbSource {
                 DbConfig::embedded_default(EmbeddedStorageProfile::InMemory)
             }
             Self::Disk { .. } => DbConfig::embedded_default(EmbeddedStorageProfile::Disk),
-            Self::ObjectStorage { .. } => DbConfig::new(),
+            Self::ObjectStorage { .. } | Self::ObjectStore { .. } => DbConfig::new(),
         }
+    }
+
+    /// A reader of the writer epoch this source's newest manifest records,
+    /// which needs no handle ([`StoredWriterEpochReader`]).
+    ///
+    /// Builds the source's object store now, once: every
+    /// [`StoredWriterEpochReader::read`] reuses its client, so a caller that
+    /// polls keeps one credential cache and one connection pool instead of
+    /// building them for each read. [`Self::InMemory`] builds a store no one
+    /// else holds, so its reader always reads `None`; share one in-memory
+    /// store through [`Self::InMemoryToken`].
+    ///
+    /// ```
+    /// use std::num::NonZeroU64;
+    ///
+    /// use db::{DbConfig, HelixDB, HelixDbSource, ManagedWriterOpenIntent, ProcessLocalDatabaseToken};
+    ///
+    /// # tokio_test::block_on(async {
+    /// let token = ProcessLocalDatabaseToken::new("db").unwrap();
+    /// let source = || HelixDbSource::InMemoryToken { token: token.clone() };
+    /// let reader = source().stored_writer_epoch_reader().unwrap();
+    /// assert_eq!(reader.read().await.unwrap(), None);
+    ///
+    /// let epoch = NonZeroU64::new(7).unwrap();
+    /// let writer = HelixDB::open_managed_writer_with_config(
+    ///     source(),
+    ///     DbConfig::new(),
+    ///     epoch,
+    ///     ManagedWriterOpenIntent::Bootstrap,
+    /// )
+    /// .await
+    /// .unwrap();
+    /// assert_eq!(reader.read().await.unwrap(), Some(epoch));
+    /// writer.close().await.unwrap();
+    /// # });
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Building the object store fails: a [`Self::Disk`] root that does not
+    /// exist, say, or an [`Self::ObjectStorage`] configuration its builder
+    /// rejects.
+    pub fn stored_writer_epoch_reader(self) -> Result<StoredWriterEpochReader> {
+        let (path, store, _) = self.into_parts()?;
+        Ok(StoredWriterEpochReader(
+            slatedb::admin::Admin::builder(path, store).build(),
+        ))
     }
 
     /// The database path, its object store, and whether a writer's garbage
@@ -566,9 +706,10 @@ impl HelixDbSource {
         // LocalFileSystem cannot advance GC boundary files: it has no conditional overwrite.
         let gc_boundary_files = match &self {
             Self::Disk { .. } => GcBoundaryFiles::Off,
-            Self::InMemory { .. } | Self::InMemoryToken { .. } | Self::ObjectStorage { .. } => {
-                GcBoundaryFiles::AsConfigured
-            }
+            Self::InMemory { .. }
+            | Self::InMemoryToken { .. }
+            | Self::ObjectStorage { .. }
+            | Self::ObjectStore { .. } => GcBoundaryFiles::AsConfigured,
         };
         let (path, object_store): (String, Arc<dyn ObjectStore>) = match self {
             Self::InMemory { database } => {
@@ -584,48 +725,68 @@ impl HelixDbSource {
                     Arc::new(LocalFileSystem::new_with_prefix(root)?.with_fsync(true));
                 (database, object_store)
             }
-            Self::ObjectStorage { database, bucket } => {
-                let object_store: Arc<dyn ObjectStore> = match bucket {
-                    ObjectStorageBucket::S3 {
-                        name,
-                        region,
-                        endpoint,
-                        allow_http,
-                    } => {
-                        let builder = AmazonS3Builder::from_env()
-                            .with_bucket_name(name)
-                            .with_region(region)
-                            .with_allow_http(allow_http);
-                        let builder = match endpoint {
-                            Some(endpoint) => builder.with_endpoint(endpoint),
-                            None => builder,
-                        };
-                        #[cfg(feature = "async-index-benchmark")]
-                        let builder =
-                            builder.with_http_connector(benchmark::io::Connector::default());
-                        Arc::new(builder.build()?)
-                    }
-                    ObjectStorageBucket::Gcs { name } => {
-                        let builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(name);
-                        #[cfg(feature = "async-index-benchmark")]
-                        let builder =
-                            builder.with_http_connector(benchmark::io::Connector::default());
-                        Arc::new(builder.build()?)
-                    }
-                    ObjectStorageBucket::Azure { account, container } => {
-                        let builder = MicrosoftAzureBuilder::from_env()
-                            .with_account(account)
-                            .with_container_name(container);
-                        #[cfg(feature = "async-index-benchmark")]
-                        let builder =
-                            builder.with_http_connector(benchmark::io::Connector::default());
-                        Arc::new(builder.build()?)
-                    }
-                };
-                (database, object_store)
-            }
+            Self::ObjectStorage { database, bucket } => (database, bucket.object_store()?),
+            Self::ObjectStore { database, store } => (database, store),
         };
         Ok((path, object_store, gc_boundary_files))
+    }
+}
+
+impl ObjectStorageBucket {
+    /// A client for this bucket, the same one [`HelixDB`] opens it with, with
+    /// credentials from the environment as each variant documents. Building
+    /// it makes no request.
+    ///
+    /// ```
+    /// use db::ObjectStorageBucket;
+    ///
+    /// let bucket = ObjectStorageBucket::S3 {
+    ///     name: "acme-data".to_string(),
+    ///     region: "us-east-2".to_string(),
+    ///     endpoint: Some("http://minio:9000".to_string()),
+    ///     allow_http: true,
+    /// };
+    /// assert!(bucket.object_store().is_ok());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The service's builder error, such as malformed credentials.
+    pub fn object_store(self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(match self {
+            Self::S3 {
+                name,
+                region,
+                endpoint,
+                allow_http,
+            } => {
+                let builder = AmazonS3Builder::from_env()
+                    .with_bucket_name(name)
+                    .with_region(region)
+                    .with_allow_http(allow_http);
+                let builder = match endpoint {
+                    Some(endpoint) => builder.with_endpoint(endpoint),
+                    None => builder,
+                };
+                #[cfg(feature = "async-index-benchmark")]
+                let builder = builder.with_http_connector(benchmark::io::Connector::default());
+                Arc::new(builder.build()?)
+            }
+            Self::Gcs { name } => {
+                let builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(name);
+                #[cfg(feature = "async-index-benchmark")]
+                let builder = builder.with_http_connector(benchmark::io::Connector::default());
+                Arc::new(builder.build()?)
+            }
+            Self::Azure { account, container } => {
+                let builder = MicrosoftAzureBuilder::from_env()
+                    .with_account(account)
+                    .with_container_name(container);
+                #[cfg(feature = "async-index-benchmark")]
+                let builder = builder.with_http_connector(benchmark::io::Connector::default());
+                Arc::new(builder.build()?)
+            }
+        })
     }
 }
 
@@ -1695,7 +1856,7 @@ impl HelixDB {
         let slate_db_cache = build_slate_db_cache(config.cache().mode()).await?;
         log_stage("slatedb_cache_construction", stage_started);
         let write_runtime = write_runtime::WriteRuntime::start()?;
-        let settings = gc_boundary_files.writer_settings(&config);
+        let mut settings = gc_boundary_files.writer_settings(&config);
         let dropped = Arc::<index_lifecycle::dropped::Registry>::default();
         let compactor = index_lifecycle::dropped::compactor(
             &settings,
@@ -1704,12 +1865,30 @@ impl HelixDB {
             Arc::clone(&dropped),
         );
         let compaction_slots = index_lifecycle::dropped::compaction_slots(&settings);
+        // A filter needs its own collector builder, which SlateDB then prefers
+        // to the settings' collector options: move the options into the
+        // builder so the collector runs exactly as the settings say, and only
+        // when they enable one (SlateDB skips empty options the same way).
+        let gc_builder = config.gc_filter().and_then(|filter| {
+            let options = settings
+                .garbage_collector_options
+                .take_if(|options| !options.is_empty())?;
+            Some(
+                slatedb::GarbageCollectorBuilder::new(path.clone(), Arc::clone(&object_store))
+                    .with_options(options)
+                    .with_gc_filter(Arc::clone(filter)),
+            )
+        });
         let builder = Db::builder(path.clone(), Arc::clone(&object_store))
             .with_merge_operator(Arc::new(merge_operator::HelixMergeOperator::new()))
             .with_settings(settings)
             .with_write_runtime(write_runtime.handle());
-        let mut builder = match compactor {
+        let builder = match compactor {
             Some(compactor) => builder.with_compactor_builder(compactor),
+            None => builder,
+        };
+        let mut builder = match gc_builder {
+            Some(gc_builder) => builder.with_gc_builder(gc_builder),
             None => builder,
         };
         if let WriterOpenMode::Managed { writer_epoch, .. } = &open_mode {
@@ -2977,6 +3156,46 @@ impl HelixDB {
         &self.inner.config
     }
 
+    /// Recover a lost create receipt without enqueuing DDL. A shared property
+    /// key alone is insufficient to identify a build after a schema change.
+    async fn get_index_build(
+        &self,
+        scope: DataScope,
+        spec: &ir::IndexDdlCreateSpec,
+    ) -> Result<index_lifecycle::IndexOperationStatus> {
+        use index_lifecycle::{repository::load_index_record, IndexStateV2};
+
+        let definition = runtime_catalog::dynamic_index_definition_from_create_spec(spec)?;
+        let identity = definition.identity();
+        let record = match self.storage() {
+            HelixStorage::Reader(reader) => {
+                load_index_record(reader.as_ref(), scope, &identity).await?
+            }
+            HelixStorage::Writer(writer) => {
+                let snapshot = writer.db().snapshot()?;
+                load_index_record(snapshot.as_ref(), scope, &identity).await?
+            }
+        };
+        let missing = || HelixDbError::IndexNotFound(format!("{identity:?}"));
+        let record = record
+            .filter(|index| index.definition() == &definition)
+            .ok_or_else(missing)?;
+        let id = match record.state() {
+            IndexStateV2::Building {
+                build_operation_id, ..
+            }
+            | IndexStateV2::Aborting {
+                build_operation_id, ..
+            } => *build_operation_id,
+            IndexStateV2::Active {
+                completed_build_operation_id,
+                ..
+            } => *completed_build_operation_id,
+            IndexStateV2::Dropping { .. } | IndexStateV2::Dropped { .. } => return Err(missing()),
+        };
+        self.get_index_operation(scope, id).await
+    }
+
     /// Reads one retained index operation in exactly `scope`.
     ///
     /// A wrong scope is intentionally indistinguishable from an unknown or
@@ -3080,15 +3299,20 @@ impl HelixDB {
     ///
     /// Label scans and index builds read a label's rows through its bitmap,
     /// so a row the bitmap lacks is invisible to both; see
-    /// [`index_lifecycle::LabelBitmapAudit`]. This reads every node and edge
-    /// row of `scope` once.
+    /// [`index_lifecycle::LabelBitmapAudit`]. [`index_lifecycle::LabelAuditScan::Full`]
+    /// reads every node and edge row of `scope` once;
+    /// [`index_lifecycle::LabelAuditScan::Sampled`] reads bounded windows of
+    /// them and every label bitmap once, so its time stays flat with the
+    /// store's size.
     ///
     /// ```
     /// # #![recursion_limit = "256"]
     /// # tokio_test::block_on(async {
     /// use db::encoding::v2::keys::scope::DataScope;
+    /// use db::index_lifecycle::{LabelAuditSample, LabelAuditScan};
     /// use db::{HelixDB, HelixDbSource};
     /// use helix_ast::{batch, query::QueryRequest, traversal, value::PropertyInput};
+    /// use std::num::{NonZeroU32, NonZeroU64};
     ///
     /// let db = HelixDB::open(HelixDbSource::InMemory {
     ///     database: "label-bitmap-audit-example".to_string(),
@@ -3101,25 +3325,44 @@ impl HelixDB {
     ///         )
     ///         .returning(["created"]),
     /// )).await.unwrap();
-    /// let audit = db.audit_label_bitmaps(DataScope::LegacyUnscoped).await.unwrap();
+    /// let audit = db
+    ///     .audit_label_bitmaps(DataScope::LegacyUnscoped, LabelAuditScan::Full)
+    ///     .await
+    ///     .unwrap();
     /// assert!(audit.is_complete());
     /// assert_eq!(audit.findings[0].label, "User");
-    /// assert_eq!(audit.findings[0].rows, 1);
+    /// assert_eq!((audit.findings[0].rows, audit.findings[0].members), (1, 1));
+    ///
+    /// // A sampled audit of so small a store reads every row too.
+    /// let sample = LabelAuditSample {
+    ///     seed: 1,
+    ///     windows: NonZeroU32::new(4).unwrap(),
+    ///     window_rows: NonZeroU32::new(64).unwrap(),
+    ///     window_bytes: NonZeroU64::new(1 << 20).unwrap(),
+    /// };
+    /// let sampled = db
+    ///     .audit_label_bitmaps(DataScope::LegacyUnscoped, LabelAuditScan::Sampled(sample))
+    ///     .await
+    ///     .unwrap();
+    /// assert!(sampled.is_complete());
+    /// assert_eq!(sampled.scan, LabelAuditScan::Sampled(sample));
+    /// assert_eq!((sampled.findings[0].rows, sampled.findings[0].members), (1, 1));
     /// db.close().await.unwrap();
     /// # });
     /// ```
     pub async fn audit_label_bitmaps(
         &self,
         scope: DataScope,
+        scan: index_lifecycle::LabelAuditScan,
     ) -> Result<index_lifecycle::LabelBitmapAudit> {
         match self.storage() {
             HelixStorage::Reader(reader) => {
                 let snapshot = reader.snapshot().await?;
-                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope).await
+                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope, scan).await
             }
             HelixStorage::Writer(writer) => {
                 let snapshot = writer.db().snapshot()?;
-                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope).await
+                index_lifecycle::label_audit::audit(snapshot.as_ref(), scope, scan).await
             }
         }
     }
@@ -3230,18 +3473,39 @@ impl HelixDB {
                 actual: self.mode().as_str(),
             });
         };
-        let receipt =
-            index_lifecycle::lifecycle::create_index_operation_from_current_source_with_control(
-                writer.db(),
-                scope,
-                definition,
-                mode,
-                durability,
-                execution_control,
-            )
-            .await?;
-        self.notify_index_worker();
-        Ok(receipt)
+        let create = index_lifecycle::lifecycle::stage_index_create_from_current_source(
+            writer.db(),
+            scope,
+            definition,
+            mode,
+            execution_control,
+        )
+        .await?;
+        self.commit_and_wake_index_worker(create, durability).await
+    }
+
+    /// Commits one request's lifecycle change and wakes the worker for it. A
+    /// settled change wakes the worker too, which costs one queue scan.
+    ///
+    /// Cancelling the request before this call commits nothing. From here the
+    /// commit can land even if the caller stops waiting, and nothing else is
+    /// certain to wake an idle worker, so `commit_completions` finishes both
+    /// as a spawned task that [`Self::close`] waits for.
+    async fn commit_and_wake_index_worker<T: Send + 'static>(
+        &self,
+        change: index_lifecycle::outbox::LifecycleChange<T>,
+        durability: transaction::CommitDurability,
+    ) -> Result<T> {
+        let worker = self.inner.index_worker_wake.clone();
+        let commit = async move {
+            let outcome = change.commit(durability).await?;
+            let Some(worker) = &worker else {
+                return Ok(outcome);
+            };
+            worker.wake();
+            Ok(outcome)
+        };
+        self.inner.commit_completions.run(commit)?.await
     }
 
     /// Resolves canonical settings and atomically enqueues one public DROP or abort.
@@ -3377,19 +3641,16 @@ impl HelixDB {
                 actual: self.mode().as_str(),
             });
         };
-        let operation = index_lifecycle::outbox::retry_operation_with_control(
+        let retry = index_lifecycle::outbox::stage_operation_retry(
             writer.db(),
             scope,
             operation_id,
             execution_control,
         )
         .await?;
-        if matches!(
-            operation.execution_state(),
-            index_lifecycle::IndexOperationExecutionState::Queued { .. }
-        ) {
-            self.notify_index_worker();
-        }
+        let operation = self
+            .commit_and_wake_index_worker(retry, transaction::CommitDurability::Durable)
+            .await?;
         Ok(
             self.vector_build_report(index_lifecycle::IndexOperationStatus::from_record(
                 &operation,
@@ -3425,13 +3686,16 @@ impl HelixDB {
         // back; see [`Self::DDL_CONFLICT_RETRIES`].
         let mut retries = 0;
         let operation = loop {
-            match index_lifecycle::outbox::abort_operation_with_control(
+            let abort = index_lifecycle::outbox::stage_operation_abort(
                 writer.db(),
                 scope,
                 operation_id,
                 execution_control,
             )
-            .await
+            .await?;
+            match self
+                .commit_and_wake_index_worker(abort, transaction::CommitDurability::Durable)
+                .await
             {
                 Err(error)
                     if error.is_transaction_conflict() && retries < Self::DDL_CONFLICT_RETRIES =>
@@ -3442,12 +3706,6 @@ impl HelixDB {
                 outcome => break outcome,
             }
         }?;
-        if matches!(
-            operation.execution_state(),
-            index_lifecycle::IndexOperationExecutionState::Queued { .. }
-        ) {
-            self.notify_index_worker();
-        }
         Ok(
             self.vector_build_report(index_lifecycle::IndexOperationStatus::from_record(
                 &operation,
@@ -3533,7 +3791,7 @@ impl HelixDB {
         // operations.
         match self.storage() {
             HelixStorage::Writer(writer) => {
-                self.repair_legacy_reader_blockers_once(writer.db(), tenant_scope)
+                self.repair_legacy_reader_blockers_once(writer, tenant_scope)
                     .await?;
             }
             HelixStorage::Reader(_) => {}
@@ -3651,9 +3909,12 @@ impl HelixDB {
     /// Concurrent first requests in a scope run one pass: the scope's refresh
     /// permit serializes them and each re-checks after acquiring it. Callers
     /// must not already hold that permit.
+    ///
+    /// Every requeue a pass commits wakes the worker, even if the pass then
+    /// fails or its caller is cancelled: the next pass finds nothing to requeue.
     async fn repair_legacy_reader_blockers_once(
         &self,
-        db: &slatedb::Db,
+        writer: &Arc<HelixWriter>,
         scope: DataScope,
     ) -> Result<()> {
         let repaired = || {
@@ -3667,7 +3928,7 @@ impl HelixDB {
         if repaired() {
             return Ok(());
         }
-        let _refresh_permit = self
+        let refresh_permit = self
             .inner
             .index_scope_gates
             .catalog_refresh_permit(scope)
@@ -3679,19 +3940,33 @@ impl HelixDB {
         self.inner
             .legacy_blocker_repair_passes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let repaired =
-            index_lifecycle::outbox::reconcile_legacy_reader_coordination_operations(db, scope)
-                .await?;
-        if repaired > 0 {
-            self.notify_index_worker();
-        }
-        self.inner
-            .runtime_state
-            .write()
-            .expect("runtime state lock is not poisoned")
-            .legacy_blockers_repaired
-            .insert(scope);
-        Ok(())
+        let db = Self {
+            inner: Arc::clone(&self.inner),
+        };
+        let writer = Arc::clone(writer);
+        let repair = async move {
+            let _refresh_permit = refresh_permit;
+            let repaired =
+                index_lifecycle::outbox::reconcile_legacy_reader_coordination_operations(
+                    writer.db(),
+                    scope,
+                )
+                .await;
+            // Each requeue commits on its own, so a failed pass may have
+            // committed some.
+            if !matches!(repaired, Ok(0)) {
+                db.notify_index_worker();
+            }
+            repaired?;
+            db.inner
+                .runtime_state
+                .write()
+                .expect("runtime state lock is not poisoned")
+                .legacy_blockers_repaired
+                .insert(scope);
+            Ok(())
+        };
+        self.inner.commit_completions.run(repair)?.await
     }
 
     /// Execute a physical plan exactly as emitted by the planner.
@@ -3854,6 +4129,51 @@ impl HelixDB {
         .await
         .map(query_service::QueryResponse::into_json_bytes)
         .map_err(HelixDbError::from)
+    }
+
+    /// Plan an SDK-built query without executing it, returning value-free planner diagnostics.
+    pub async fn explain_query(
+        &self,
+        request: QueryRequest,
+    ) -> Result<helix_planner::diagnostics::PlannerDiagnostics> {
+        self.explain_query_scoped(request, DataScope::LegacyUnscoped)
+            .await
+    }
+
+    /// Plan an SDK-built query in a request storage namespace without executing it.
+    pub async fn explain_query_scoped(
+        &self,
+        request: QueryRequest,
+        tenant_scope: DataScope,
+    ) -> Result<helix_planner::diagnostics::PlannerDiagnostics> {
+        query_service::explain_query_on_scoped_controlled(
+            self,
+            request,
+            tenant_scope,
+            execution_control::ExecutionControl::unlimited(),
+        )
+        .await
+        .map_err(HelixDbError::from)
+    }
+
+    /// Plan an SDK-built query encoded as JSON bytes without executing it.
+    pub async fn explain_query_json(&self, request_json: &[u8]) -> Result<Vec<u8>> {
+        self.explain_query_json_scoped(request_json, DataScope::LegacyUnscoped)
+            .await
+    }
+
+    /// Plan an SDK-built query encoded as JSON bytes in a request storage namespace without executing it.
+    pub async fn explain_query_json_scoped(
+        &self,
+        request_json: &[u8],
+        tenant_scope: DataScope,
+    ) -> Result<Vec<u8>> {
+        let request = QueryRequest::from_json_slice(request_json)
+            .map_err(|error| HelixDbError::InvalidQueryJson(error.to_string()))?;
+        let diagnostics = self.explain_query_scoped(request, tenant_scope).await?;
+        serde_json::to_vec(&diagnostics).map_err(|error| {
+            HelixDbError::from(query_service::QueryServiceError::JsonSerialize(error))
+        })
     }
 
     /// Cancels owned tasks and idempotently closes the underlying storage.
@@ -5254,7 +5574,7 @@ impl HelixDB {
         // The repair takes the refresh permit itself, so it runs first.
         match self.storage() {
             HelixStorage::Writer(writer) => {
-                self.repair_legacy_reader_blockers_once(writer.db(), scope)
+                self.repair_legacy_reader_blockers_once(writer, scope)
                     .await?;
             }
             HelixStorage::Reader(_) => {}
@@ -5320,7 +5640,7 @@ impl HelixDB {
                 actual: self.mode().as_str(),
             });
         };
-        self.repair_legacy_reader_blockers_once(writer.db(), scope)
+        self.repair_legacy_reader_blockers_once(writer, scope)
             .await?;
         let observation = CatalogObservation::WriterVersion(permit.version());
         // A reused catalog needs no storage view; only a miss opens one.
@@ -5463,11 +5783,13 @@ async fn build_slate_db_cache(config: &CacheMode) -> Result<Option<slate_cache::
 mod tests {
     use super::*;
     use crate::encoding::keys::scope::TenantId;
+    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
     use helix_ast::batch::{read_batch, write_batch};
     use helix_ast::graph::NodeRef;
     use helix_ast::query::QueryRequest;
     use helix_ast::traversal::g;
     use helix_ast::value::PropertyInput;
+    use index_lifecycle::outbox::step_pause::StepPause;
 
     fn tenant_scope(value: &str) -> DataScope {
         DataScope::Tenant(TenantId::from_ulid_str(value).expect("valid tenant"))
@@ -7639,8 +7961,6 @@ mod tests {
     /// running ahead of durability for as long as the upload stays held.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_build_runs_at_most_one_slice_ahead_of_its_upload() {
-        use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
-
         let scope = DataScope::LegacyUnscoped;
         let store = Arc::new(GatedWalStore::new());
         // One entity per step keeps the build running for many slices.
@@ -8485,6 +8805,507 @@ mod tests {
         close_shared(db).await;
     }
 
+    /// Longest a cancelled request's work may take to finish by itself.
+    const CANCELLED_WORK_BOUND: Duration = Duration::from_secs(20);
+
+    /// Opens a writer over `store` whose worker is idle behind one blocked
+    /// build: a unique index over two users that share an email.
+    async fn open_with_blocked_unique_build(
+        database: &str,
+        store: &Arc<GatedWalStore>,
+    ) -> (HelixDB, index_lifecycle::IndexOperationId) {
+        let db = HelixDB::open_with_object_store_for_tests(
+            database,
+            Arc::clone(store) as Arc<dyn ObjectStore>,
+        )
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        db.cypher(cypher::Request::new(
+            "UNWIND range(0, 1) AS i CREATE (:User {email: 'shared'})",
+        ))
+        .await
+        .expect("users load");
+        let operation_id = accepted_operation(
+            db.enqueue_index_create(
+                DataScope::LegacyUnscoped,
+                &user_email_create(helix_planner::catalog::IndexUniqueness::Unique),
+                ir::IndexCreateMode::ErrorIfExists,
+            )
+            .await
+            .expect("create is enqueued"),
+        );
+        wait_for_operation_status(&db, operation_id, |status| {
+            matches!(
+                status,
+                index_lifecycle::IndexOperationStatus::Blocked { .. }
+            )
+        })
+        .await;
+        let_worker_go_idle(&db).await;
+        (db, operation_id)
+    }
+
+    fn user_email_create(
+        uniqueness: helix_planner::catalog::IndexUniqueness,
+    ) -> ir::IndexDdlCreateSpec {
+        ir::IndexDdlCreateSpec::NodeEquality {
+            key: helix_planner::catalog::ScopedPropertyKey::try_new("User", "email")
+                .expect("valid index key"),
+            uniqueness,
+        }
+    }
+
+    /// Lets the worker finish the scans earlier wakes asked for. One that is
+    /// still scanning would find the next request's work without its wake.
+    async fn let_worker_go_idle(db: &HelixDB) {
+        let worker = db
+            .inner
+            .index_worker_wake
+            .as_ref()
+            .expect("a writer runs the worker");
+        tokio::time::timeout(CANCELLED_WORK_BOUND, worker.idle())
+            .await
+            .expect("the worker goes idle");
+    }
+
+    async fn wait_for_operation_status(
+        db: &HelixDB,
+        operation_id: index_lifecycle::IndexOperationId,
+        expected: fn(&index_lifecycle::IndexOperationStatus) -> bool,
+    ) {
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            while !expected(
+                &db.get_index_operation(DataScope::LegacyUnscoped, operation_id)
+                    .await
+                    .expect("operation status loads"),
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the worker brings the operation to the expected status");
+    }
+
+    /// The record this writer has applied, durable or not.
+    async fn applied_operation(
+        db: &HelixDB,
+        scope: DataScope,
+        operation_id: index_lifecycle::IndexOperationId,
+    ) -> index_lifecycle::IndexOperationRecord {
+        let snapshot = db.inner_db().snapshot().expect("snapshot opens");
+        index_lifecycle::outbox::read_operation(snapshot.as_ref(), scope, operation_id)
+            .await
+            .expect("operation reads")
+            .expect("the operation exists")
+    }
+
+    /// Drives `request` until its commit is applied, then drops it.
+    ///
+    /// The commit's WAL upload is held meanwhile, so the request is still
+    /// waiting for its durable commit when it is dropped. Uploads stay held.
+    async fn cancel_once_applied<T>(
+        store: &GatedWalStore,
+        request: impl std::future::Future<Output = T>,
+        applied: impl AsyncFn() -> bool,
+    ) {
+        store.uploads.send_replace(WalUploads::Held);
+        let mut request = Box::pin(request);
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            loop {
+                assert!(
+                    futures::poll!(request.as_mut()).is_pending(),
+                    "no request finishes before its upload"
+                );
+                if applied().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the request's commit is applied");
+    }
+
+    /// An abort whose caller goes away after the commit applied, but before
+    /// it is acknowledged, still wakes the idle worker: cleanup finishes with
+    /// nothing else asking for it.
+    #[tokio::test]
+    async fn abort_cancelled_during_its_commit_still_cleans_up() {
+        let store = Arc::new(GatedWalStore::new());
+        let (db, operation_id) =
+            open_with_blocked_unique_build("cancelled-abort-cleans-up", &store).await;
+        let scope = DataScope::LegacyUnscoped;
+        cancel_once_applied(
+            &store,
+            db.abort_index_operation(scope, operation_id),
+            async || {
+                applied_operation(&db, scope, operation_id)
+                    .await
+                    .progress()
+                    .is_aborting_build()
+            },
+        )
+        .await;
+        store.uploads.send_replace(WalUploads::Open);
+        wait_for_operation_status(&db, operation_id, |status| {
+            matches!(
+                status,
+                index_lifecycle::IndexOperationStatus::Aborted { .. }
+            )
+        })
+        .await;
+        db.close().await.expect("writer closes");
+    }
+
+    /// A retry whose caller goes away after the commit applied still wakes
+    /// the idle worker, which finishes the repaired build.
+    #[tokio::test]
+    async fn retry_cancelled_during_its_commit_still_finishes_the_build() {
+        let store = Arc::new(GatedWalStore::new());
+        let (db, operation_id) =
+            open_with_blocked_unique_build("cancelled-retry-finishes", &store).await;
+        let scope = DataScope::LegacyUnscoped;
+        db.cypher(cypher::Request::new("MATCH (user:User) DETACH DELETE user"))
+            .await
+            .expect("the duplicates are deleted");
+        let_worker_go_idle(&db).await;
+        cancel_once_applied(
+            &store,
+            db.retry_index_operation(scope, operation_id),
+            async || {
+                !matches!(
+                    applied_operation(&db, scope, operation_id)
+                        .await
+                        .execution_state(),
+                    index_lifecycle::IndexOperationExecutionState::Blocked(_)
+                )
+            },
+        )
+        .await;
+        store.uploads.send_replace(WalUploads::Open);
+        wait_for_operation_status(&db, operation_id, |status| {
+            matches!(
+                status,
+                index_lifecycle::IndexOperationStatus::Succeeded { .. }
+            )
+        })
+        .await;
+        db.close().await.expect("writer closes");
+    }
+
+    /// A CREATE whose caller goes away after the commit applied still wakes
+    /// the idle worker, which builds the index.
+    #[tokio::test]
+    async fn create_cancelled_during_its_commit_still_builds_the_index() {
+        let store = Arc::new(GatedWalStore::new());
+        let db = HelixDB::open_with_object_store_for_tests(
+            "cancelled-create-builds",
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        )
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        let_worker_go_idle(&db).await;
+        let scope = DataScope::LegacyUnscoped;
+        let identity = index_lifecycle::ValidatedDynamicIndexDefinition::try_from(
+            crate::config::SecondaryIndexDefinition::node_equality("User", "email")
+                .expect("secondary definition validates"),
+        )
+        .expect("secondary definition enters V2")
+        .identity();
+        let record = async || {
+            index_lifecycle::repository::load_index_record(db.inner_db().as_ref(), scope, &identity)
+                .await
+                .expect("index record reads")
+        };
+        let spec = user_email_create(helix_planner::catalog::IndexUniqueness::NonUnique);
+        cancel_once_applied(
+            &store,
+            db.enqueue_index_create(scope, &spec, ir::IndexCreateMode::ErrorIfExists),
+            async || record().await.is_some(),
+        )
+        .await;
+        store.uploads.send_replace(WalUploads::Open);
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            while !matches!(
+                record().await.expect("the index stays recorded").state(),
+                index_lifecycle::IndexStateV2::Active { .. }
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the detached create wakes the worker, which builds the index");
+        db.close().await.expect("writer closes");
+    }
+
+    /// The two requests that settle a blocked build.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Resolution {
+        Abort,
+        Retry,
+    }
+
+    impl Resolution {
+        const ALL: [Self; 2] = [Self::Abort, Self::Retry];
+
+        async fn request(
+            self,
+            db: &HelixDB,
+            operation_id: index_lifecycle::IndexOperationId,
+            control: &execution_control::ExecutionControl,
+        ) -> Result<index_lifecycle::IndexOperationStatus> {
+            let scope = DataScope::LegacyUnscoped;
+            match self {
+                Self::Abort => {
+                    db.abort_index_operation_with_control(scope, operation_id, control)
+                        .await
+                }
+                Self::Retry => {
+                    db.retry_index_operation_with_control(scope, operation_id, control)
+                        .await
+                }
+            }
+        }
+
+        /// Holds the next request of this kind once it has staged its change,
+        /// before it commits.
+        fn pause_before_commit(self, db: &HelixDB) -> StepPause {
+            StepPause::arm(
+                &db.inner_db(),
+                match self {
+                    Self::Abort => index_lifecycle::IndexOperationProgress::is_aborting_build,
+                    Self::Retry => index_lifecycle::IndexOperationProgress::is_constructing_build,
+                },
+            )
+        }
+
+        /// Waits until the worker has nothing left to do for the request. The
+        /// users still share their email, so a retried build blocks again.
+        async fn wait_for_worker(
+            self,
+            db: &HelixDB,
+            operation_id: index_lifecycle::IndexOperationId,
+        ) {
+            wait_for_operation_status(
+                db,
+                operation_id,
+                match self {
+                    Self::Abort => |status| {
+                        matches!(
+                            status,
+                            index_lifecycle::IndexOperationStatus::Aborted { .. }
+                        )
+                    },
+                    Self::Retry => |status| {
+                        matches!(
+                            status,
+                            index_lifecycle::IndexOperationStatus::Blocked { .. }
+                        )
+                    },
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Rewrites the operation's record with its own bytes, so a request that
+    /// has read it can no longer commit.
+    async fn conflict_with_readers_of(
+        db: &HelixDB,
+        operation_id: index_lifecycle::IndexOperationId,
+    ) {
+        let key = encoding::v2::keys::ManagedIndexKey::Data {
+            scope: DataScope::LegacyUnscoped,
+            kind: encoding::v2::keys::ScopedKey::operation(operation_id),
+        }
+        .to_bytes();
+        let record = db
+            .inner_db()
+            .get(&key)
+            .await
+            .expect("operation reads")
+            .expect("the operation exists");
+        db.inner_db()
+            .put(&key, record)
+            .await
+            .expect("the unchanged record is rewritten");
+    }
+
+    /// A request cancelled or expired before its commit changes nothing, and
+    /// neither does one cancelled while its commit loses a conflict. The same
+    /// request sent again still works.
+    #[tokio::test]
+    async fn abort_or_retry_cancelled_before_its_commit_changes_nothing() {
+        let unlimited = execution_control::ExecutionControl::unlimited();
+        for resolution in Resolution::ALL {
+            let store = Arc::new(GatedWalStore::new());
+            let (db, operation_id) =
+                open_with_blocked_unique_build("cancelled-before-commit", &store).await;
+            let applied = || applied_operation(&db, DataScope::LegacyUnscoped, operation_id);
+            let blocked = applied().await;
+
+            drop(resolution.request(&db, operation_id, &unlimited));
+            let expired = execution_control::ExecutionControl::from_timeout(Duration::ZERO);
+            assert!(matches!(
+                resolution.request(&db, operation_id, &expired).await,
+                Err(HelixDbError::QueryDeadlineExceeded)
+            ));
+            assert_eq!(applied().await, blocked, "{resolution:?}");
+
+            for conflicting in [false, true] {
+                let pause = resolution.pause_before_commit(&db);
+                let mut request = Box::pin(resolution.request(&db, operation_id, &unlimited));
+                tokio::select! {
+                    _ = request.as_mut() => panic!("the request is held before its commit"),
+                    () = pause.reached() => {}
+                }
+                if conflicting {
+                    conflict_with_readers_of(&db, operation_id).await;
+                    pause.release();
+                    assert!(futures::poll!(request.as_mut()).is_pending());
+                }
+                drop(request);
+                drop(pause);
+                // Time for a commit left behind to land, were there one.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(
+                    applied().await,
+                    blocked,
+                    "{resolution:?}, conflicting: {conflicting}"
+                );
+            }
+
+            resolution
+                .request(&db, operation_id, &unlimited)
+                .await
+                .expect("the request still works");
+            assert_ne!(
+                applied().await.operation_revision(),
+                blocked.operation_revision(),
+                "{resolution:?}"
+            );
+            resolution.wait_for_worker(&db, operation_id).await;
+            db.close().await.expect("writer closes");
+        }
+    }
+
+    /// A cancelled abort or retry leaves its commit where close() waits for
+    /// it. Close then ends, releases the runtime, and a reopened writer finds
+    /// the change.
+    #[tokio::test]
+    async fn close_finishes_a_cancelled_abort_or_retry() {
+        for resolution in Resolution::ALL {
+            let store = Arc::new(GatedWalStore::new());
+            let (db, operation_id) =
+                open_with_blocked_unique_build("cancelled-then-closed", &store).await;
+            let scope = DataScope::LegacyUnscoped;
+            let blocked = applied_operation(&db, scope, operation_id).await;
+            cancel_once_applied(
+                &store,
+                resolution.request(
+                    &db,
+                    operation_id,
+                    &execution_control::ExecutionControl::unlimited(),
+                ),
+                async || applied_operation(&db, scope, operation_id).await != blocked,
+            )
+            .await;
+
+            let runtime = Arc::downgrade(&db.inner);
+            let mut close = Box::pin(db.close());
+            assert!(futures::poll!(close.as_mut()).is_pending());
+            assert!(matches!(
+                db.inner.commit_completions.run(async {}),
+                Err(HelixDbError::DatabaseClosed)
+            ));
+            // The held upload blocks storage's own close too, so look at the
+            // completions close waits for rather than at close itself.
+            assert!(
+                futures::poll!(Box::pin(db.inner.commit_completions.seal_and_wait())).is_pending(),
+                "{resolution:?}: the detached commit is tracked until it finishes"
+            );
+            store.uploads.send_replace(WalUploads::Open);
+            tokio::time::timeout(CANCELLED_WORK_BOUND, close)
+                .await
+                .expect("close ends once the commit does")
+                .expect("writer closes");
+            drop(db);
+            assert!(
+                runtime.upgrade().is_none(),
+                "{resolution:?}: the finished commit retained its runtime"
+            );
+
+            let reopened = HelixDB::open_with_object_store_for_tests(
+                "cancelled-then-closed",
+                Arc::new(store.restarted()) as Arc<dyn ObjectStore>,
+            )
+            .await
+            .expect("writer reopens");
+            resolution.wait_for_worker(&reopened, operation_id).await;
+            assert!(
+                applied_operation(&reopened, scope, operation_id)
+                    .await
+                    .operation_revision()
+                    > blocked.operation_revision(),
+                "{resolution:?}: the change outlived the close"
+            );
+            reopened.close().await.expect("reopened writer closes");
+        }
+    }
+
+    /// An abort retries a commit that lost a conflict up to
+    /// [`HelixDB::DDL_CONFLICT_RETRIES`] times. A retry reports its first
+    /// conflict to the caller. Neither changes anything until it commits.
+    #[tokio::test]
+    async fn abort_and_retry_keep_their_conflict_handling() {
+        let unlimited = execution_control::ExecutionControl::unlimited();
+        for (resolution, retries) in [
+            (Resolution::Abort, HelixDB::DDL_CONFLICT_RETRIES),
+            (Resolution::Retry, 0),
+        ] {
+            let store = Arc::new(GatedWalStore::new());
+            let (db, operation_id) =
+                open_with_blocked_unique_build("conflicting-resolution", &store).await;
+            let applied = || applied_operation(&db, DataScope::LegacyUnscoped, operation_id);
+            let blocked = applied().await;
+            // One conflict more than the request absorbs, then exactly as many.
+            for conflicts in [retries + 1, retries] {
+                let mut pause = resolution.pause_before_commit(&db);
+                let request = resolution.request(&db, operation_id, &unlimited);
+                let conflict_attempts = async {
+                    for _ in 0..conflicts {
+                        pause.reached().await;
+                        assert_eq!(applied().await, blocked, "{resolution:?}");
+                        conflict_with_readers_of(&db, operation_id).await;
+                        let next = resolution.pause_before_commit(&db);
+                        drop(std::mem::replace(&mut pause, next));
+                    }
+                    drop(pause);
+                };
+                let (outcome, ()) = tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+                    tokio::join!(request, conflict_attempts)
+                })
+                .await
+                .expect("the request stages once per conflict");
+                if conflicts > retries {
+                    assert!(
+                        outcome
+                            .expect_err("every attempt conflicted")
+                            .is_transaction_conflict(),
+                        "{resolution:?}"
+                    );
+                    assert_eq!(applied().await, blocked, "{resolution:?}");
+                } else {
+                    outcome.expect("the last attempt commits");
+                }
+            }
+            resolution.wait_for_worker(&db, operation_id).await;
+            db.close().await.expect("writer closes");
+        }
+    }
+
     fn manual_secondary_lifecycle_config() -> DbConfig {
         DbConfig::new().with_secondary_index_lifecycle_tuning(
             config::SecondaryIndexLifecycleTuning::default()
@@ -8936,7 +9757,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             while users(
                 &reader
-                    .audit_label_bitmaps(scope)
+                    .audit_label_bitmaps(scope, index_lifecycle::LabelAuditScan::Full)
                     .await
                     .expect("reader audits"),
             ) < 30
@@ -8973,7 +9794,7 @@ mod tests {
         let audits = async {
             for _ in 0..20 {
                 let audit = reader
-                    .audit_label_bitmaps(scope)
+                    .audit_label_bitmaps(scope, index_lifecycle::LabelAuditScan::Full)
                     .await
                     .expect("reader audits");
                 assert!(audit.is_complete(), "{audit:?}");
@@ -8982,7 +9803,7 @@ mod tests {
         };
         tokio::join!(writes, audits);
         assert!(writer
-            .audit_label_bitmaps(scope)
+            .audit_label_bitmaps(scope, index_lifecycle::LabelAuditScan::Full)
             .await
             .expect("writer audits")
             .is_complete());
@@ -9093,19 +9914,12 @@ mod tests {
         writer.close().await.expect("writer closes");
     }
 
-    /// The first planning in a scope requeues obsolete reader-coordination
-    /// blockers; later planning, reloads, and explicit refreshes never rescan.
-    #[tokio::test]
-    async fn planning_repairs_obsolete_reader_blockers_once_per_scope() {
-        let db = HelixDB::open(HelixDbSource::InMemory {
-            database: "planning-legacy-blocker-repair".to_string(),
-        })
-        .await
-        .expect("writer opens");
-        db.wait_for_startup_cache_warm().await;
-        let scope = tenant_scope("0000000000000000000000000D");
-        let other_scope = tenant_scope("0000000000000000000000000E");
-
+    /// Stores a `User.email` build one step from activation that is blocked on
+    /// the obsolete reader coordination, and returns its id and record key.
+    async fn seed_legacy_reader_blocker(
+        db: &HelixDB,
+        scope: DataScope,
+    ) -> (index_lifecycle::IndexOperationId, bytes::Bytes) {
         let definition = index_lifecycle::ValidatedDynamicIndexDefinition::try_from(
             crate::config::SecondaryIndexDefinition::node_equality("User", "email")
                 .expect("secondary definition validates"),
@@ -9180,6 +9994,23 @@ mod tests {
             .put(&operation_key, legacy)
             .await
             .expect("legacy blocked operation is seeded");
+        (operation_id, operation_key)
+    }
+
+    /// The first planning in a scope requeues obsolete reader-coordination
+    /// blockers; later planning, reloads, and explicit refreshes never rescan.
+    #[tokio::test]
+    async fn planning_repairs_obsolete_reader_blockers_once_per_scope() {
+        let db = HelixDB::open(HelixDbSource::InMemory {
+            database: "planning-legacy-blocker-repair".to_string(),
+        })
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        let scope = tenant_scope("0000000000000000000000000D");
+        let other_scope = tenant_scope("0000000000000000000000000E");
+
+        let (_, operation_key) = seed_legacy_reader_blocker(&db, scope).await;
 
         let passes = || {
             db.inner
@@ -9228,6 +10059,109 @@ mod tests {
             before + 2,
             "concurrent first requests in a scope run one repair pass"
         );
+        db.close().await.expect("writer closes");
+    }
+
+    /// A repair whose planning request goes away after a requeue applied
+    /// still wakes the idle worker for the requeued operation.
+    #[tokio::test]
+    async fn repair_cancelled_during_its_commit_still_wakes_the_worker() {
+        let store = Arc::new(GatedWalStore::new());
+        let db = HelixDB::open_with_object_store_for_tests(
+            "cancelled-repair-wakes",
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        )
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        let scope = tenant_scope("0000000000000000000000000D");
+        let (operation_id, _) = seed_legacy_reader_blocker(&db, scope).await;
+        let blocked = applied_operation(&db, scope, operation_id)
+            .await
+            .operation_revision();
+        let_worker_go_idle(&db).await;
+        cancel_once_applied(
+            &store,
+            db.planner_context_scoped_prepared(ParamBindings::default(), scope),
+            async || {
+                applied_operation(&db, scope, operation_id)
+                    .await
+                    .operation_revision()
+                    != blocked
+            },
+        )
+        .await;
+        let requeued = applied_operation(&db, scope, operation_id).await;
+        assert!(matches!(
+            requeued.execution_state(),
+            index_lifecycle::IndexOperationExecutionState::Queued { .. }
+        ));
+        store.uploads.send_replace(WalUploads::Open);
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            while applied_operation(&db, scope, operation_id)
+                .await
+                .operation_revision()
+                == requeued.operation_revision()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the detached repair wakes the worker, which claims the operation");
+        db.close().await.expect("writer closes");
+    }
+
+    /// A repair that requeues one operation and then fails on a later one
+    /// still wakes the idle worker for the requeued operation.
+    #[tokio::test]
+    async fn repair_failing_after_a_requeue_still_wakes_the_worker() {
+        let db = HelixDB::open(HelixDbSource::InMemory {
+            database: "failed-repair-wakes".to_string(),
+        })
+        .await
+        .expect("writer opens");
+        db.wait_for_startup_cache_warm().await;
+        let scope = tenant_scope("0000000000000000000000000D");
+        let (operation_id, _) = seed_legacy_reader_blocker(&db, scope).await;
+        let undecodable_id = index_lifecycle::IndexOperationId::from_bytes([0x5E; 16])
+            .expect("operation id is valid");
+        assert!(undecodable_id.as_bytes() > operation_id.as_bytes());
+        db.inner_db()
+            .put(
+                encoding::v2::keys::ManagedIndexKey::Data {
+                    scope,
+                    kind: encoding::v2::keys::ScopedKey::operation(undecodable_id),
+                }
+                .to_bytes(),
+                b"undecodable",
+            )
+            .await
+            .expect("undecodable operation is seeded");
+        let blocked = applied_operation(&db, scope, operation_id)
+            .await
+            .operation_revision()
+            .get();
+        let_worker_go_idle(&db).await;
+
+        assert!(
+            db.planner_context_scoped_prepared(ParamBindings::default(), scope)
+                .await
+                .is_err(),
+            "the pass fails on the undecodable operation"
+        );
+        // The requeue advances the revision once; the worker's claim again.
+        tokio::time::timeout(CANCELLED_WORK_BOUND, async {
+            while applied_operation(&db, scope, operation_id)
+                .await
+                .operation_revision()
+                .get()
+                <= blocked + 1
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the failed repair wakes the worker, which claims the operation");
         db.close().await.expect("writer closes");
     }
 }

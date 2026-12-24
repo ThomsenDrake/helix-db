@@ -203,6 +203,84 @@ impl HelixQueryService {
         )
         .await
     }
+
+    /// Plan an inline query without executing it, returning value-free planner diagnostics.
+    pub async fn explain_query(
+        &self,
+        request: QueryRequest,
+    ) -> std::result::Result<PlannerDiagnostics, QueryServiceError> {
+        self.explain_query_scoped(request, DataScope::LegacyUnscoped)
+            .await
+    }
+
+    /// Plan an inline query in a request storage namespace without executing it.
+    pub async fn explain_query_scoped(
+        &self,
+        request: QueryRequest,
+        tenant_scope: DataScope,
+    ) -> std::result::Result<PlannerDiagnostics, QueryServiceError> {
+        self.explain_query_scoped_controlled(request, tenant_scope, ExecutionControl::unlimited())
+            .await
+    }
+
+    /// Plan an inline query with request-scoped monotonic cancellation without executing it.
+    pub async fn explain_query_scoped_controlled(
+        &self,
+        request: QueryRequest,
+        tenant_scope: DataScope,
+        execution_control: ExecutionControl,
+    ) -> std::result::Result<PlannerDiagnostics, QueryServiceError> {
+        explain_query_on_scoped_controlled(
+            self.db.as_ref(),
+            request,
+            tenant_scope,
+            execution_control,
+        )
+        .await
+    }
+}
+
+pub(crate) async fn explain_query_on_scoped_controlled(
+    db: &HelixDB,
+    request: QueryRequest,
+    tenant_scope: DataScope,
+    execution_control: ExecutionControl,
+) -> std::result::Result<PlannerDiagnostics, QueryServiceError> {
+    request
+        .check_nesting()
+        .map_err(|error| QueryServiceError::InvalidRequest(error.to_string()))?;
+    execution_control.check()?;
+    let (batch, params) = match ValidatedQuery::from_request(request)? {
+        ValidatedQuery::Read {
+            batch, parameters, ..
+        } => (BatchQuery::Read(batch), parameters),
+        ValidatedQuery::Write { batch, parameters } => (BatchQuery::Write(batch), parameters),
+    };
+    let prepared = execution_control
+        .run(db.planner_context_scoped_prepared(params, tenant_scope))
+        .await?;
+    execution_control.check()?;
+    let entries = match &batch {
+        BatchQuery::Read(batch) => batch.entries().len(),
+        BatchQuery::Write(batch) => batch.entries.len(),
+    };
+    let planning = match entries > INLINE_PLANNING_ENTRIES {
+        false => {
+            let planning = plan_controlled(&batch, &prepared, || execution_control.check());
+            drop(batch);
+            planning
+        }
+        true => {
+            crate::execution_control::run_blocking(&execution_control, move |probe| {
+                let planning = plan_controlled(&batch, &prepared, || probe.check());
+                drop(batch);
+                Ok(planning)
+            })
+            .await?
+        }
+    }?;
+    execution_control.check()?;
+    Ok(planning.into_parts().1)
 }
 
 pub(crate) async fn execute_query_on_observed<B: ResponseBody>(
@@ -612,8 +690,9 @@ fn query_param_bindings(
 ///
 /// Ordinary graph-element streams expose public identity objects such as
 /// `{"$id": 7}` rather than interpreter row state. Ranked search streams add
-/// their public `$distance` or `$score` field, and grep adds `$match_count`
-/// and `$matches`. Rows with explicitly visible
+/// their public `$distance` or `$score` field, hybrid search adds
+/// `$rrf_score` (plus the `$distance` and `$score` of the arms that found the
+/// row), and grep adds `$match_count` and `$matches`. Rows with explicitly visible
 /// bindings, paths, or sacks retain their annotated row envelope.
 ///
 /// The body is either the exact JSON bytes transports send (the default) or,
@@ -802,6 +881,8 @@ static PUBLIC_MATCH_COUNT: std::sync::LazyLock<NonEmptyString> =
     std::sync::LazyLock::new(|| NonEmptyString::from_static("$match_count"));
 static PUBLIC_MATCHES: std::sync::LazyLock<NonEmptyString> =
     std::sync::LazyLock::new(|| NonEmptyString::from_static("$matches"));
+static PUBLIC_RRF_SCORE: std::sync::LazyLock<NonEmptyString> =
+    std::sync::LazyLock::new(|| NonEmptyString::from_static(helix_planner::ir::RRF_SCORE_PROPERTY));
 static PUBLIC_SCORE: std::sync::LazyLock<NonEmptyString> =
     std::sync::LazyLock::new(|| NonEmptyString::from_static("$score"));
 
@@ -827,6 +908,7 @@ impl Serialize for RowJson<'_> {
                 let after_id = [
                     virtual_entry(&PUBLIC_MATCH_COUNT),
                     virtual_entry(&PUBLIC_MATCHES),
+                    virtual_entry(&PUBLIC_RRF_SCORE),
                     virtual_entry(&PUBLIC_SCORE),
                 ];
                 let mut object = serializer.serialize_map(Some(
@@ -2859,6 +2941,39 @@ mod tests {
                 },
                 { "$id": 6, "$match_count": 2 },
             ])
+        );
+    }
+
+    #[test]
+    fn execution_result_serializes_hybrid_annotations_in_sorted_key_order() {
+        let fused = [
+            ("$score", 1.5),
+            ("$rrf_score", 0.03125),
+            ("$distance", 0.25),
+        ]
+        .into_iter()
+        .map(|(annotation, value)| (name(annotation), PropertyValue::F64(value)))
+        .collect::<RowVirtualProperties>();
+        let vector_only =
+            RowVirtualProperties::from_one(name("$rrf_score"), PropertyValue::F64(0.015625));
+        let result = ExecutionResult {
+            last: None,
+            variables: BTreeMap::new(),
+            returns: BTreeMap::from([(
+                name("hits"),
+                ReturnedValue::Present(ExecutionValue::Stream(vec![
+                    row_with_virtual_properties(ElementRef::Node(3), fused),
+                    row_with_virtual_properties(ElementRef::Edge(4), vector_only),
+                ])),
+            )]),
+        };
+
+        let response =
+            QueryResponse::from_execution_result(result).expect("execution result serializes");
+
+        assert_eq!(
+            std::str::from_utf8(response.json_bytes()).unwrap(),
+            r#"{"hits":[{"$distance":0.25,"$id":3,"$rrf_score":0.03125,"$score":1.5},{"$id":4,"$rrf_score":0.015625}]}"#
         );
     }
 

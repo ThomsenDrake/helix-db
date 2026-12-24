@@ -27,12 +27,9 @@ impl optimizer::OptimizerRule for RootBranchImplementationRule {
     }
 
     fn apply(&self, input: optimizer::RuleInput<'_>) -> optimizer::RuleResult {
-        let logical::LogicalExpr::RootBranch(branch) = input.expr else {
+        let logical::LogicalExpr::RootBranch(_) = input.expr else {
             return optimizer::RuleResult::NotApplicable;
         };
-        if contracts::empty_access_for_input(branch.input()).is_empty_access() {
-            return optimizer::RuleResult::NotApplicable;
-        }
         physical_result(physical::PhysicalAlternative::new(
             physical::PhysicalExpr::Control(physical::PhysicalControlOp::Branch),
             contracts::control_flow_delivered(),
@@ -67,15 +64,25 @@ impl optimizer::OptimizerRule for RootRepeatImplementationRule {
         let logical::LogicalExpr::RootRepeat(repeat) = input.expr else {
             return optimizer::RuleResult::NotApplicable;
         };
-        if contracts::empty_access_for_input(repeat.input()).is_empty_access() {
-            return optimizer::RuleResult::NotApplicable;
-        }
+        // Each iteration runs the body over a whole level, so price one
+        // unknown-size level per iteration the repeat may run, not one in
+        // total: a deeper repeat is never cheaper than a shallower one.
+        let iterations = repeat
+            .plan()
+            .stop
+            .max_iterations(repeat.plan().max_depth)
+            .get();
+        let rows = input
+            .storage
+            .default_unknown_scan_rows
+            .as_rows()
+            .saturating_mul(u64::try_from(iterations).unwrap_or(u64::MAX));
         physical_result(physical::PhysicalAlternative::new(
             physical::PhysicalExpr::Control(physical::PhysicalControlOp::Repeat),
             contracts::control_flow_delivered(),
             input
                 .storage
-                .stream_operator(input.storage.default_unknown_scan_rows),
+                .stream_operator(crate::cost::EstimatedRows::rows(rows)),
         ))
     }
 }

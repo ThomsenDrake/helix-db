@@ -4248,17 +4248,21 @@ async fn direct_range_access_covers_writer_reader_and_active_transaction_views()
                 key,
                 &ir::IndexRange::All,
                 ir::RangeScanIteration::Forward,
+                &[],
             )
             .await
             .unwrap();
         for id in expected {
             assert_eq!(
-                reader_context.next_range_cursor(&mut cursor).await.unwrap(),
+                reader_context
+                    .next_range_cursor(&mut cursor, None)
+                    .await
+                    .unwrap(),
                 Some(id)
             );
         }
         assert!(reader_context
-            .next_range_cursor(&mut cursor)
+            .next_range_cursor(&mut cursor, None)
             .await
             .unwrap()
             .is_none());

@@ -31,12 +31,30 @@ use slatedb::object_store::memory::InMemory;
 
 #[path = "production_contracts/arithmetic.rs"]
 mod arithmetic;
+#[path = "production_contracts/counts_after_root_steps.rs"]
+mod counts_after_root_steps;
+#[path = "production_contracts/empty_sources.rs"]
+mod empty_sources;
+#[path = "production_contracts/filter_hoisting.rs"]
+mod filter_hoisting;
 #[path = "production_contracts/grep.rs"]
 mod grep;
+#[path = "production_contracts/hybrid_search.rs"]
+mod hybrid_search;
+#[path = "production_contracts/id_tie_pages.rs"]
+mod id_tie_pages;
 #[path = "production_contracts/matches.rs"]
 mod matches;
+#[path = "production_contracts/order_through_dedup.rs"]
+mod order_through_dedup;
 #[path = "production_contracts/pull_paths.rs"]
 mod pull_paths;
+#[path = "production_contracts/repeat_frontier.rs"]
+mod repeat_frontier;
+#[path = "production_contracts/unbound_parameter_counts.rs"]
+mod unbound_parameter_counts;
+#[path = "production_contracts/unread_variables.rs"]
+mod unread_variables;
 
 fn run_high_stack_contract<F, Fut>(name: &'static str, contract: F)
 where
@@ -713,6 +731,7 @@ fn public_query_response_exposes_telemetry_safe_planner_diagnostics() {
                     },
                 ),
             ],
+            ..helix_planner::diagnostics::PlannerDiagnostics::default()
         },
     )
     .expect("diagnostic response converts");
@@ -6830,6 +6849,7 @@ async fn ordered_multi_range_intersections_match_explicit_sort_prefixes() {
                 | exec::ExecOp::Expand { .. }
                 | exec::ExecOp::VectorSearch { .. }
                 | exec::ExecOp::TextSearch { .. }
+                | exec::ExecOp::HybridSearch { .. }
                 | exec::ExecOp::Filter { .. }
                 | exec::ExecOp::IndexMembership { .. }
                 | exec::ExecOp::Grep { .. }
