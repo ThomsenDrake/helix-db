@@ -134,6 +134,20 @@ impl ExecutionRow {
         self.path.is_simple()
     }
 
+    /// The last node on the row's path: the row's own node, or for an edge
+    /// row the node it arrived from, which a both-direction expansion from
+    /// the edge leaves.
+    pub(super) fn last_node(&self) -> Option<u64> {
+        self.path
+            .elements()
+            .iter()
+            .rev()
+            .find_map(|element| match element {
+                ElementRef::Node(id) => Some(*id),
+                ElementRef::Edge(_) => None,
+            })
+    }
+
     pub(super) fn set_sack(&mut self, value: DbPropertyValue) {
         self.sack.set(value);
     }
@@ -187,6 +201,12 @@ impl RowVirtualProperties {
     /// Sets one runtime-only property while preserving existing row annotations.
     pub(super) fn insert(&mut self, name: ir::NonEmptyString, value: DbPropertyValue) {
         self.values.insert(name, value);
+    }
+
+    /// Removes one runtime-only property, so a step that recomputes an
+    /// annotation cannot leave a stale upstream value behind.
+    pub(super) fn remove(&mut self, name: &ir::NonEmptyString) {
+        self.values.remove(name);
     }
 }
 
@@ -596,6 +616,28 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn virtual_properties_remove_only_the_named_annotation() {
+        let name = |value: &str| ir::NonEmptyString::new(value).unwrap();
+        let mut properties =
+            RowVirtualProperties::from_one(name("$distance"), DbPropertyValue::F64(0.5));
+        properties.insert(name("$score"), DbPropertyValue::F64(2.0));
+
+        properties.remove(&name("$rrf_score"));
+        assert!(properties.contains(&name("$distance")));
+        assert!(properties.contains(&name("$score")));
+
+        properties.remove(&name("$distance"));
+        assert!(!properties.contains(&name("$distance")));
+        assert_eq!(
+            properties.get(&name("$score")),
+            Some(DbPropertyValue::F64(2.0))
+        );
+
+        properties.remove(&name("$score"));
+        assert!(properties.is_empty());
+    }
 
     #[test]
     fn execution_value_len_and_empty_are_shape_aware() {

@@ -1,4 +1,6 @@
+use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::cache::{
@@ -168,6 +170,32 @@ impl HelixConfig {
     }
 }
 
+/// How durable write requests wait for their WAL upload to reach storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalFlushMode {
+    /// Wait for SlateDB's periodic WAL flush interval (`flush_interval`).
+    #[default]
+    Interval,
+    /// Coalesce foreground WAL flush requests at the durability boundary so at
+    /// most one immediate WAL flush is in flight at a time while waiting on the
+    /// same `durable_seq` and close/error checks.
+    Coalesced,
+}
+
+impl std::str::FromStr for WalFlushMode {
+    type Err = ConfigError;
+
+    fn from_str(value: &str) -> ConfigResult<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "interval" => Ok(Self::Interval),
+            "coalesced" => Ok(Self::Coalesced),
+            _ => Err(ConfigError::new(format!(
+                "invalid WAL flush mode `{value}`: expected interval or coalesced"
+            ))),
+        }
+    }
+}
+
 /// Embedded query telemetry is inherited only when explicitly allowed by this
 /// policy. Disabling it takes precedence over persisted and environment settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +245,9 @@ pub struct DbConfig {
     /// SlateDB runtime settings.
     slate: SlateRuntimeConfig,
 
+    /// How durable writes reach their WAL durability boundary.
+    wal_flush_mode: WalFlushMode,
+
     /// Runtime cache settings.
     cache: CacheConfig,
 
@@ -237,6 +268,20 @@ pub struct DbConfig {
 
     /// Optional attribution fields for the current open attempt.
     pub(crate) open_attribution: Option<OpenAttribution>,
+
+    /// Filter on the deletions of every writer's garbage collector.
+    gc_filter: Option<GcFilterSlot>,
+}
+
+/// A [`slatedb::GcFilter`] held by a [`DbConfig`]. The filter has no `Debug`,
+/// so the slot prints a placeholder in its place.
+#[derive(Clone)]
+struct GcFilterSlot(Arc<dyn slatedb::GcFilter>);
+
+impl fmt::Debug for GcFilterSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GcFilter")
+    }
 }
 
 impl DbConfig {
@@ -254,6 +299,7 @@ impl DbConfig {
                 .expect("default lease size is nonzero"),
             id_lease_refill_threshold: DEFAULT_LEASE_REFILL_THRESHOLD,
             slate: SlateRuntimeConfig::new(),
+            wal_flush_mode: WalFlushMode::Interval,
             cache: CacheConfig::default(),
             secondary_index_lifecycle: SecondaryIndexLifecycleTuning::default(),
             search_index_backfill: SearchIndexBackfillLimits::default(),
@@ -261,6 +307,7 @@ impl DbConfig {
             migrations: MigrationTuning::default(),
             index_operation_queue: super::IndexOperationQueueTuning::default(),
             open_attribution: None,
+            gc_filter: None,
         }
     }
 
@@ -363,6 +410,11 @@ impl DbConfig {
     /// SlateDB runtime settings.
     pub const fn slate(&self) -> &SlateRuntimeConfig {
         &self.slate
+    }
+
+    /// How durable write requests reach their WAL durability boundary.
+    pub const fn wal_flush_mode(&self) -> WalFlushMode {
+        self.wal_flush_mode
     }
 
     /// Runtime cache settings.
@@ -542,6 +594,50 @@ impl DbConfig {
 }
 
 impl DbConfig {
+    /// Filter every object a writer's SlateDB garbage collector would delete.
+    ///
+    /// The filter sees the candidates of every collector task (WAL, compacted
+    /// SSTs, manifests and compactions) after SlateDB's own retention checks,
+    /// and returns the subset that may be deleted. A filter that only means
+    /// to hold some objects must pass the others through. It has no error
+    /// channel, so a filter that cannot decide must keep its candidates.
+    ///
+    /// Only writers run a collector, and only while their SlateDB settings
+    /// enable one: the filter changes no setting and never turns a collector
+    /// on. A later call replaces the filter.
+    ///
+    /// ```
+    /// use std::collections::HashSet;
+    /// use std::sync::Arc;
+    ///
+    /// use slatedb::{GcFilter, ObjectMetadata};
+    ///
+    /// /// Keeps every WAL file; lets everything else go.
+    /// struct KeepWal;
+    ///
+    /// #[async_trait::async_trait]
+    /// impl GcFilter for KeepWal {
+    ///     async fn filter(&self, candidates: HashSet<ObjectMetadata>) -> HashSet<ObjectMetadata> {
+    ///         candidates
+    ///             .into_iter()
+    ///             .filter(|object| !object.location.as_ref().contains("/wal/"))
+    ///             .collect()
+    ///     }
+    /// }
+    ///
+    /// let config = db::DbConfig::new().with_gc_filter(Arc::new(KeepWal));
+    /// assert!(format!("{config:?}").contains("GcFilter"));
+    /// ```
+    pub fn with_gc_filter(mut self, filter: Arc<dyn slatedb::GcFilter>) -> Self {
+        self.gc_filter = Some(GcFilterSlot(filter));
+        self
+    }
+
+    /// The filter [`Self::with_gc_filter`] attached, if any.
+    pub(crate) fn gc_filter(&self) -> Option<&Arc<dyn slatedb::GcFilter>> {
+        self.gc_filter.as_ref().map(|slot| &slot.0)
+    }
+
     /// Set custom SlateDB runtime settings.
     pub fn with_slate_settings(mut self, settings: slatedb::Settings) -> Self {
         self.slate = self.slate.with_runtime_settings(settings);
@@ -569,6 +665,30 @@ impl DbConfig {
     /// ```
     pub fn with_wal_flush_interval_ms(mut self, interval: NonZeroU64) -> Self {
         self.slate = self.slate.with_wal_flush_interval_ms(interval);
+        self
+    }
+
+    /// Set how durable write requests trigger WAL flushes.
+    ///
+    /// Defaults to [`WalFlushMode::Interval`], which observes the durable
+    /// sequence without requesting an early upload. [`WalFlushMode::Coalesced`]
+    /// coalesces foreground flush requests into one in-flight WAL flush at a
+    /// time while keeping the same durable-sequence, close, error, and timeout
+    /// checks.
+    ///
+    /// ```
+    /// use db::config::{DbConfig, WalFlushMode};
+    ///
+    /// assert_eq!(DbConfig::new().wal_flush_mode(), WalFlushMode::Interval);
+    /// assert_eq!(
+    ///     DbConfig::new()
+    ///         .with_wal_flush_mode(WalFlushMode::Coalesced)
+    ///         .wal_flush_mode(),
+    ///     WalFlushMode::Coalesced
+    /// );
+    /// ```
+    pub const fn with_wal_flush_mode(mut self, mode: WalFlushMode) -> Self {
+        self.wal_flush_mode = mode;
         self
     }
 

@@ -5,6 +5,7 @@ mod filter;
 mod implementation;
 mod membership;
 mod order;
+mod search_domain;
 mod simplification;
 mod source_index;
 mod support;
@@ -21,8 +22,9 @@ pub use self::{
 };
 
 /// Whether a required stream-filter rewrite still applies to `expr`: index
-/// membership for filters behind the source, or the source index for a
-/// leading filter a property index serves.
+/// membership for filters behind the source, the source index for a
+/// leading filter a property index serves, or the index-wide text search for
+/// a leading text search over its index's whole domain.
 ///
 /// The implementation rules of every kind in
 /// `REQUIRED_STREAM_FILTER_KINDS` refuse `expr` exactly when this holds, so
@@ -70,12 +72,12 @@ fn rewrite_stream_expr(
     rewrite: &impl StreamFilterRewrite,
 ) -> Option<logical::LogicalExpr> {
     match expr {
-        logical::LogicalExpr::AccessFilter(filter) => {
-            rewrite.access_filter(filter).map(access_stream_expr)
-        }
-        logical::LogicalExpr::AccessPipeline(pipeline) => {
-            rewrite.access_pipeline(pipeline).map(access_stream_expr)
-        }
+        logical::LogicalExpr::AccessFilter(filter) => rewrite
+            .access_filter(filter)
+            .map(logical::LogicalExpr::from),
+        logical::LogicalExpr::AccessPipeline(pipeline) => rewrite
+            .access_pipeline(pipeline)
+            .map(logical::LogicalExpr::from),
         logical::LogicalExpr::RootPipeline(pipeline) => {
             rewrite_root_pipeline(pipeline, rewrite).map(logical::LogicalExpr::RootPipeline)
         }
@@ -156,18 +158,5 @@ fn rewrite_root_pipeline(
             input.unwrap_or_else(|| pipeline.input().clone()),
             ops.unwrap_or_else(|| pipeline.ops_at_least().clone()),
         ),
-    }
-}
-
-/// The logical expression of one rewritten access stream. Filter rewrites
-/// only produce paths and pipelines.
-fn access_stream_expr(stream: logical::AccessStream) -> logical::LogicalExpr {
-    match stream {
-        logical::AccessStream::Path(path) => logical::LogicalExpr::AccessPath(path),
-        logical::AccessStream::Pipeline(pipeline) => logical::LogicalExpr::AccessPipeline(pipeline),
-        logical::AccessStream::Filter(filter) => logical::LogicalExpr::AccessFilter(filter),
-        logical::AccessStream::Order(order) => logical::LogicalExpr::AccessOrder(order),
-        logical::AccessStream::Distinct(distinct) => logical::LogicalExpr::AccessDistinct(distinct),
-        logical::AccessStream::Window(window) => logical::LogicalExpr::AccessWindow(window),
     }
 }
