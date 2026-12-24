@@ -393,10 +393,6 @@ fn rule_metadata_encodes_scheduler_applicability() {
         .applicability
         .matches(&pipeline_order));
 
-    let root_empty_rule = RuleMetadata::new(
-        RuleId::known(KnownRuleId::RootControlFlowEmpty),
-        RuleKind::Exploration,
-    );
     let root_branch_rule = RuleMetadata::new(
         RuleId::known(KnownRuleId::SeedRootBranch),
         RuleKind::Implementation,
@@ -423,13 +419,16 @@ fn rule_metadata_encodes_scheduler_applicability() {
         node_access_expr(ir::NodeAccessPlan::AllScan),
         2,
     );
-    assert!(root_empty_rule.applicability.matches(&empty_branch));
-    assert!(root_empty_rule.applicability.matches(&empty_repeat));
-    assert!(!root_empty_rule.applicability.matches(&non_empty_branch));
-    assert!(root_branch_rule.applicability.matches(&non_empty_branch));
-    assert!(!root_branch_rule.applicability.matches(&empty_branch));
-    assert!(root_repeat_rule.applicability.matches(&non_empty_repeat));
-    assert!(!root_repeat_rule.applicability.matches(&empty_repeat));
+    // An empty input changes nothing: the implementation rule is the only one
+    // for either family.
+    for branch in [&empty_branch, &non_empty_branch] {
+        assert!(root_branch_rule.applicability.matches(branch));
+        assert!(!root_repeat_rule.applicability.matches(branch));
+    }
+    for repeat in [&empty_repeat, &non_empty_repeat] {
+        assert!(root_repeat_rule.applicability.matches(repeat));
+        assert!(!root_branch_rule.applicability.matches(repeat));
+    }
 
     let access_window_rule = RuleMetadata::new(
         RuleId::known(KnownRuleId::AccessWindow),
@@ -449,7 +448,7 @@ fn rule_metadata_encodes_scheduler_applicability() {
         ir::NodeAccessPlan::PointIds {
             ids: ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one_and_rest(7, vec![9])).unwrap(),
         },
-        logical::AccessWindowRange::new(1, Some(2)).unwrap(),
+        logical::AccessWindowRange::new(2, Some(3)).unwrap(),
     );
     assert!(access_window_rule.applicability.matches(&rewrite_window));
     assert!(!access_window_rule.applicability.matches(&ordinary_window));
@@ -508,8 +507,8 @@ fn rule_metadata_encodes_scheduler_applicability() {
     let noop_distinct = node_access_distinct_expr(ir::NodeAccessPlan::PointIds {
         ids: ir::ElementIds::new(ir::AtLeast::<_, 1>::from_one_and_rest(7, vec![9])).unwrap(),
     });
-    let ordinary_distinct = node_access_distinct_expr(ir::NodeAccessPlan::LabelScan {
-        label: ir::NonEmptyString::new("User").unwrap(),
+    let ordinary_distinct = node_access_distinct_expr(ir::NodeAccessPlan::FromParam {
+        param: ir::NonEmptyString::new("ids").unwrap(),
     });
     assert!(access_distinct_rule.applicability.matches(&noop_distinct));
     assert!(!access_distinct_rule

@@ -105,6 +105,8 @@ pub(crate) struct IndexFamilyCapabilities {
     /// The writer's dropped-generation registry, which every committed step
     /// of every family is reported to.
     dropped: Arc<dropped::Registry>,
+    /// Process-local non-overlapping per-stage duration and byte metrics.
+    stage_reports: Arc<outbox::OperationStageReports>,
 }
 
 /// Runtime-only Active text compaction service installed by the text driver.
@@ -129,7 +131,7 @@ pub(crate) trait ActiveTextCompactionDriver: Send + Sync {
 impl IndexFamilyCapabilities {
     /// Builds a registry from the three installed family drivers and the
     /// writer's dropped-generation registry.
-    pub(crate) const fn new(
+    pub(crate) fn new(
         secondary: IndexFamilyCapability,
         vector: IndexFamilyCapability,
         text: IndexFamilyCapability,
@@ -142,7 +144,12 @@ impl IndexFamilyCapabilities {
             text,
             text_compactor,
             dropped,
+            stage_reports: Arc::new(outbox::OperationStageReports::default()),
         }
+    }
+
+    pub(crate) fn stage_reports(&self) -> &Arc<outbox::OperationStageReports> {
+        &self.stage_reports
     }
 
     fn driver(
@@ -311,6 +318,7 @@ enum InFlightTask {
         limits: SearchIndexBatchLimits,
         /// Told of each step the task commits.
         dropped: Arc<dropped::Registry>,
+        stage_reports: Arc<outbox::OperationStageReports>,
         /// Ends the claim slice early once shutdown is requested.
         shutdown: watch::Receiver<bool>,
         _permits: InFlightPermits,
@@ -342,15 +350,16 @@ impl InFlightTask {
         let target = self.target();
         let did_work = match self {
             Self::Operation {
+                target: operation_id,
                 claim,
                 driver,
                 limits,
                 dropped,
+                stage_reports,
                 shutdown,
                 _permits,
                 #[cfg(feature = "index-lifecycle-testing")]
                 lifecycle_metrics,
-                ..
             } => 'operation: {
                 let PendingClaim {
                     eligible,
@@ -399,15 +408,10 @@ impl InFlightTask {
                             crate::index_lifecycle_testing::AutomaticLifecycleTaskKind::Text
                         }
                     });
-                // The task target keeps every other task of this writer off
-                // the operation for the whole slice; see [`CLAIM_SLICE`].
                 let slice = std::time::Instant::now();
                 let mut claimed = claimed;
-                // Whether a step of this slice committed without waiting for
-                // its WAL upload.
-                let mut applied = false;
+                let mut last_applied_stage = None;
                 loop {
-                    // The dispatcher observed only the slice's first step.
                     #[cfg(test)]
                     crate::migrations::observe_legacy_text_migration_operation(&claimed.record)?;
                     let claim = if *shutdown.borrow() || slice.elapsed() >= CLAIM_SLICE {
@@ -415,7 +419,11 @@ impl InFlightTask {
                     } else {
                         ClaimContinuation::Retain
                     };
-                    let executed = outbox::execute_claimed_step_with_evidence(
+                    let before_stage = super::IndexOperationStatus::from_record(&claimed.record)
+                        .common()
+                        .stage;
+                    stage_reports.begin_step(operation_id, before_stage);
+                    let executed = match outbox::execute_claimed_step_with_evidence(
                         db.as_ref(),
                         &claimed,
                         driver.as_ref(),
@@ -424,26 +432,44 @@ impl InFlightTask {
                         claim,
                         &dropped,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(executed) => executed,
+                        Err(error) => {
+                            stage_reports.cancel_step(operation_id);
+                            return Err(error);
+                        }
+                    };
+                    stage_reports.observe_step(operation_id, executed.evidence);
                     #[cfg(feature = "index-lifecycle-testing")]
                     lifecycle_metrics.observe_operation(executed.evidence);
-                    applied |=
-                        executed.evidence.outcome == outbox::CommittedOperationStep::Progressed;
+                    if executed.evidence.outcome == outbox::CommittedOperationStep::Progressed {
+                        last_applied_stage = Some(executed.evidence.before_stage);
+                    }
+                    if matches!(
+                        executed.evidence.outcome,
+                        outbox::CommittedOperationStep::Blocked
+                            | outbox::CommittedOperationStep::Completed
+                    ) {
+                        stage_reports.log_terminal(&claimed.record, executed.evidence.outcome);
+                    }
                     let Some(retained) = executed.retained else {
-                        // See [`CLAIM_SLICE`]: the slice ends once its steps
-                        // are durable. A blocked or completed step waited for
-                        // its upload, which made every earlier one durable;
-                        // after any other last step, such as a progressed one
-                        // or a retained claim found superseded, the slice
-                        // uploads what its progressed steps applied.
-                        if applied
+                        if let Some(flush_stage) = last_applied_stage
                             && !matches!(
                                 executed.evidence.outcome,
                                 outbox::CommittedOperationStep::Blocked
                                     | outbox::CommittedOperationStep::Completed
                             )
                         {
+                            let flush_started = std::time::Instant::now();
                             db.flush().await?;
+                            let flush_micros = u64::try_from(flush_started.elapsed().as_micros())
+                                .unwrap_or(u64::MAX);
+                            stage_reports.observe_slice_flush(
+                                operation_id,
+                                flush_stage,
+                                flush_micros,
+                            );
                         }
                         break;
                     };
@@ -505,16 +531,26 @@ struct WorkerSupervisorContext {
     #[cfg(feature = "index-lifecycle-testing")]
     lifecycle_metrics: Arc<crate::index_lifecycle_testing::AutomaticLifecycleMetrics>,
     writer_epoch: WriterEpoch,
-    wake: Arc<Notify>,
+    wake: Arc<WakeSignal>,
     shutdown: watch::Receiver<bool>,
 }
 
 /// Supervisor retained by `HelixDBInner` and joined by the close protocol.
 pub(crate) struct IndexWorkerSupervisor {
     writer_epoch: WriterEpoch,
-    wake: Arc<Notify>,
+    wake: Arc<WakeSignal>,
     shutdown: watch::Sender<bool>,
     handle: JoinHandle<()>,
+}
+
+/// What [`IndexWorkerWakeHandle::wake`] signals the worker.
+#[derive(Debug, Default)]
+struct WakeSignal {
+    notify: Notify,
+    /// Whether the worker has nothing in flight and waits for a wake alone,
+    /// with no timer that would scan the queue sooner.
+    #[cfg(test)]
+    idle: watch::Sender<bool>,
 }
 
 /// Cloneable lock-free notification capability for the lifecycle worker.
@@ -523,19 +559,33 @@ pub(crate) struct IndexWorkerSupervisor {
 /// handle whose worker never starts (a reader) wakes nothing.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IndexWorkerWakeHandle {
-    wake: Arc<Notify>,
+    wake: Arc<WakeSignal>,
 }
 
 impl IndexWorkerWakeHandle {
     /// Wakes the worker, or its next wait if it is busy.
     pub(crate) fn wake(&self) {
-        self.wake.notify_one();
+        #[cfg(test)]
+        self.wake.idle.send_replace(false);
+        self.wake.notify.notify_one();
+    }
+
+    /// Waits until the worker has seen every earlier wake and will not scan
+    /// its queue again without another. Exact on a current-thread runtime.
+    #[cfg(test)]
+    pub(crate) async fn idle(&self) {
+        self.wake
+            .idle
+            .subscribe()
+            .wait_for(|idle| *idle)
+            .await
+            .expect("this handle keeps the signal open");
     }
 
     /// Consumes a pending wake, returning whether there was one.
     #[cfg(test)]
     pub(crate) fn take_wake(&self) -> bool {
-        futures::FutureExt::now_or_never(self.wake.notified()).is_some()
+        futures::FutureExt::now_or_never(self.wake.notify.notified()).is_some()
     }
 }
 
@@ -589,7 +639,7 @@ impl IndexWorkerSupervisor {
     /// Idempotently requests shutdown and joins before storage is closed.
     pub(crate) async fn stop(self) {
         let _ = self.shutdown.send(true);
-        self.wake.notify_waiters();
+        self.wake.notify.notify_waiters();
         match self.handle.await {
             Ok(()) => {}
             Err(error) if error.is_cancelled() => {}
@@ -660,7 +710,7 @@ pub(crate) async fn process_secondary_once(
             else {
                 continue;
             };
-            outbox::execute_claimed_step_with_evidence(
+            let executed = outbox::execute_claimed_step_with_evidence(
                 db,
                 &claimed,
                 driver.as_ref(),
@@ -670,6 +720,17 @@ pub(crate) async fn process_secondary_once(
                 &capabilities.dropped,
             )
             .await?;
+            capabilities
+                .stage_reports
+                .observe_step(operation_id, executed.evidence);
+            if matches!(
+                executed.evidence.outcome,
+                outbox::CommittedOperationStep::Blocked | outbox::CommittedOperationStep::Completed
+            ) {
+                capabilities
+                    .stage_reports
+                    .log_terminal(&claimed.record, executed.evidence.outcome);
+            }
             return Ok(true);
         }
         if page.prefix_exhausted {
@@ -752,7 +813,7 @@ struct WorkerCycleContext<'a> {
     lifecycle_metrics: &'a Arc<crate::index_lifecycle_testing::AutomaticLifecycleMetrics>,
     writer_epoch: WriterEpoch,
     same_epoch_proof: Option<SameEpochRecoveryProof>,
-    wake: &'a Notify,
+    wake: &'a WakeSignal,
 }
 
 async fn run_worker_cycle(
@@ -919,7 +980,7 @@ async fn wait_for_work(
     shutdown: &mut watch::Receiver<bool>,
     tasks: &mut JoinSet<JoinedInFlightTask>,
     targets: &mut HashSet<InFlightTarget>,
-    wake: &Notify,
+    wake: &WakeSignal,
     earliest_deadline: &mut Option<tokio::time::Instant>,
     queued_work: bool,
     sweep_interval: Duration,
@@ -957,20 +1018,26 @@ async fn wait_for_work(
                     *earliest_deadline = None;
                 }
             }
-            () = wake.notified() => {}
+            () = wake.notify.notified() => {}
             () = tokio::time::sleep_until(now + delay) => {}
         }
         return Ok(false);
     }
+    let mut woken = std::pin::pin!(wake.notify.notified());
+    #[cfg(test)]
+    wake.idle
+        .send_replace(delay == IDLE_DELAY && !woken.as_mut().enable());
     tokio::select! {
         result = shutdown.changed() => {
             if result.is_err() || *shutdown.borrow() {
                 return Ok(true);
             }
         }
-        () = wake.notified() => {}
+        () = &mut woken => {}
         () = tokio::time::sleep_until(now + delay) => {}
     }
+    #[cfg(test)]
+    wake.idle.send_replace(false);
     Ok(false)
 }
 
@@ -1166,6 +1233,7 @@ async fn schedule_operation_task(
                     driver,
                     limits,
                     dropped: Arc::clone(&capabilities.dropped),
+                    stage_reports: Arc::clone(&capabilities.stage_reports),
                     shutdown: shutdown.clone(),
                     _permits: task_permits,
                     #[cfg(feature = "index-lifecycle-testing")]
@@ -1328,6 +1396,7 @@ mod tests {
             driver: Arc::new(NeverSteps),
             limits: SearchIndexBackfillLimits::default().batch(),
             dropped: Arc::default(),
+            stage_reports: Arc::default(),
             shutdown: watch::channel(false).1,
             _permits: permits
                 .try_operation(IndexOperationFamily::Secondary)
@@ -1518,7 +1587,7 @@ mod tests {
                     tasks.spawn(std::future::pending());
                 }
                 let mut targets = HashSet::new();
-                let wake = Notify::new();
+                let wake = WakeSignal::default();
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
                 let mut delay = Some(deadline);
                 tokio::time::advance(Duration::from_secs(elapsed)).await;
@@ -1711,6 +1780,7 @@ mod tests {
             driver: Arc::new(driver),
             limits: SearchIndexBackfillLimits::default().batch(),
             dropped: Arc::default(),
+            stage_reports: Arc::default(),
             shutdown,
             _permits: permits
                 .try_operation(IndexOperationFamily::Secondary)

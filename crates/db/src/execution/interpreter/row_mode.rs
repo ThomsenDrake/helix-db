@@ -36,7 +36,9 @@ impl RowModeMaxRowsSetting {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::execution::interpreter) struct RowModeMaxRows(NonZeroUsize);
+pub(in crate::execution::interpreter) struct RowModeMaxRows(
+    pub(in crate::execution::interpreter) NonZeroUsize,
+);
 
 impl RowModeMaxRows {
     fn get(self) -> usize {
@@ -64,6 +66,17 @@ impl<'db> ExecutionContext<'db> {
             return Ok(());
         };
         self.enforce_row_mode_count(op_name, rows.len(), rows_are_in_row_mode(rows))
+    }
+
+    /// Whether `HELIX_ROW_MODE_MAX_ROWS` may cap row-mode rows, without
+    /// parsing or caching the setting: an invalid value counts as set, and
+    /// fails only where [`Self::enforce_row_mode_count`] reads it.
+    pub(in crate::execution::interpreter) fn row_mode_cap_enabled(&self) -> bool {
+        match self.row_mode_max_rows {
+            RowModeMaxRowsSetting::Unread => std::env::var_os(ROW_MODE_MAX_ROWS_ENV).is_some(),
+            RowModeMaxRowsSetting::Disabled => false,
+            RowModeMaxRowsSetting::Enabled(_) => true,
+        }
     }
 
     pub(in crate::execution::interpreter) fn enforce_row_mode_count(
@@ -96,6 +109,7 @@ pub(in crate::execution::interpreter) fn op_name(op: &exec::ExecOp) -> &'static 
         exec::ExecOp::Expand { plan } => expand_op_name(plan),
         exec::ExecOp::VectorSearch { .. } => "vector_search()",
         exec::ExecOp::TextSearch { .. } => "text_search()",
+        exec::ExecOp::HybridSearch { .. } => "hybrid_search()",
         // Membership replaces a user filter and reports under its name.
         exec::ExecOp::Filter { .. } | exec::ExecOp::IndexMembership { .. } => "filter()",
         exec::ExecOp::Grep { .. } => "grep()",
