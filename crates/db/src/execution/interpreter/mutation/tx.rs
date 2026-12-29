@@ -401,7 +401,8 @@ impl<'db> ExecutionContext<'db> {
             unreachable!("a prepared write retains its original writer runtime");
         };
         let durable_through = |sequence| async move {
-            crate::transaction::await_durable_through(writer.db(), sequence)
+            writer
+                .await_durable_through(sequence)
                 .await
                 .map_err(HelixDbError::from_storage_commit)
         };
@@ -755,13 +756,8 @@ mod additional_tests {
     }
 
     /// Opens a database whose WAL uploads `gate` controls.
-    async fn gated_db(
-        name: &str,
-    ) -> (
-        HelixDB,
-        Arc<crate::search::vector::gated_wal::GatedWalStore>,
-    ) {
-        let gate = Arc::new(crate::search::vector::gated_wal::GatedWalStore::new());
+    async fn gated_db(name: &str) -> (HelixDB, Arc<helix_db_testkit::gated_wal::GatedWalStore>) {
+        let gate = Arc::new(helix_db_testkit::gated_wal::GatedWalStore::default());
         let db = test_support::open_db_with_object_store(
             name,
             Arc::clone(&gate) as Arc<dyn slatedb::object_store::ObjectStore>,
@@ -805,9 +801,8 @@ mod additional_tests {
     /// commit is applied, so it becomes durable once uploads resume.
     #[tokio::test]
     async fn a_durable_write_stops_waiting_for_a_stuck_wal_at_its_limit() {
-        use crate::search::vector::gated_wal::WalUploads;
         let (db, gate) = gated_db("durable-write-stuck-wal").await;
-        gate.uploads.send_replace(WalUploads::Held);
+        gate.hold();
         let error = tokio::time::timeout(
             Duration::from_secs(10),
             commit_row(
@@ -833,7 +828,54 @@ mod additional_tests {
             Some(Bytes::from_static(b"row")),
             "the commit is applied"
         );
-        gate.uploads.send_replace(WalUploads::Open);
+        gate.release();
+        let sequence = db.inner_db().snapshot().unwrap().seq();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::transaction::await_durable_through(&db.inner_db(), sequence),
+        )
+        .await
+        .expect("the write becomes durable once uploads resume")
+        .unwrap();
+        db.close().await.unwrap();
+    }
+
+    /// A durable write whose WAL never uploads fails with a timeout once its
+    /// durable wait limit passes, even with coalesced foreground flushing.
+    #[tokio::test]
+    async fn a_coalesced_durable_write_stops_waiting_for_a_stuck_wal_at_its_limit() {
+        let gate = Arc::new(helix_db_testkit::gated_wal::GatedWalStore::default());
+        let config = crate::config::DbConfig::new()
+            .with_wal_flush_mode(crate::config::WalFlushMode::Coalesced);
+        let db = crate::HelixDB::open_with_object_store_and_config(
+            "coalesced-durable-write-stuck-wal",
+            Arc::clone(&gate) as Arc<dyn slatedb::object_store::ObjectStore>,
+            config,
+        )
+        .await
+        .unwrap();
+        gate.hold();
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            commit_row(
+                &db,
+                1,
+                CommitDurability::Durable,
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("the limit ends the wait")
+        .expect_err("a WAL that never uploads cannot make the write durable");
+        assert!(
+            matches!(error, HelixDbError::QueryDeadlineExceeded),
+            "{error}"
+        );
+        assert!(
+            !error.error_code().failure_class().rejects_before_commit(),
+            "a timeout after the commit leaves the caller to reconcile"
+        );
+        gate.release();
         let sequence = db.inner_db().snapshot().unwrap().seq();
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -849,9 +891,8 @@ mod additional_tests {
     /// delay it.
     #[tokio::test]
     async fn an_applied_write_returns_while_its_wal_is_stuck() {
-        use crate::search::vector::gated_wal::WalUploads;
         let (db, gate) = gated_db("applied-write-stuck-wal").await;
-        gate.uploads.send_replace(WalUploads::Held);
+        gate.hold();
         tokio::time::timeout(
             Duration::from_secs(10),
             commit_row(&db, 1, CommitDurability::Applied, Duration::from_millis(1)),
@@ -859,7 +900,7 @@ mod additional_tests {
         .await
         .expect("an applied write does not wait")
         .expect("an applied write commits");
-        gate.uploads.send_replace(WalUploads::Open);
+        gate.release();
         db.close().await.unwrap();
     }
 
@@ -868,9 +909,8 @@ mod additional_tests {
     /// even without a request deadline, and at an earlier request deadline.
     #[tokio::test]
     async fn a_durable_no_op_stops_waiting_for_a_stuck_wal_at_its_limit() {
-        use crate::search::vector::gated_wal::WalUploads;
         let (db, gate) = gated_db("durable-no-op-stuck-wal").await;
-        gate.uploads.send_replace(WalUploads::Held);
+        gate.hold();
         commit_row(&db, 1, CommitDurability::Applied, Duration::ZERO)
             .await
             .expect("an applied write commits");
@@ -907,7 +947,7 @@ mod additional_tests {
                 "{case}: {error}"
             );
         }
-        gate.uploads.send_replace(WalUploads::Open);
+        gate.release();
         tokio::time::timeout(
             Duration::from_secs(10),
             no_op(
