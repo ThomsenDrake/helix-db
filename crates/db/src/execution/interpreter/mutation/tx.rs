@@ -844,8 +844,7 @@ mod additional_tests {
     /// durable wait limit passes, even with coalesced foreground flushing.
     #[tokio::test]
     async fn a_coalesced_durable_write_stops_waiting_for_a_stuck_wal_at_its_limit() {
-        use crate::search::vector::gated_wal::WalUploads;
-        let gate = Arc::new(crate::search::vector::gated_wal::GatedWalStore::new());
+        let gate = Arc::new(helix_db_testkit::gated_wal::GatedWalStore::default());
         let config = crate::config::DbConfig::new()
             .with_wal_flush_mode(crate::config::WalFlushMode::Coalesced);
         let db = crate::HelixDB::open_with_object_store_and_config(
@@ -855,7 +854,7 @@ mod additional_tests {
         )
         .await
         .unwrap();
-        gate.uploads.send_replace(WalUploads::Held);
+        gate.hold();
         let error = tokio::time::timeout(
             Duration::from_secs(10),
             commit_row(
@@ -876,7 +875,7 @@ mod additional_tests {
             !error.error_code().failure_class().rejects_before_commit(),
             "a timeout after the commit leaves the caller to reconcile"
         );
-        gate.uploads.send_replace(WalUploads::Open);
+        gate.release();
         let sequence = db.inner_db().snapshot().unwrap().seq();
         tokio::time::timeout(
             Duration::from_secs(10),
