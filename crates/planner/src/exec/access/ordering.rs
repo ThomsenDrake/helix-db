@@ -2,11 +2,14 @@
 
 use crate::{catalog, exec, ir, logical, properties};
 
+/// Range rows are keyed `[value][entity ID]`, and reverse scans restore
+/// ascending entity IDs within each equal-value group, so both iterations
+/// deliver `[property, $id asc]`.
 pub(crate) fn range_ordering(
     key: &catalog::ScopedPropertyDirectionKey,
     iteration: ir::RangeScanIteration,
 ) -> properties::DeliveredOrdering {
-    properties::DeliveredOrdering::ByKeys(ir::OrderKeys::from(ir::OrderKey {
+    properties::DeliveredOrdering::ByKeys(ir::OrderKeys::with_ascending_id_ties(ir::OrderKey {
         property: key.property.clone(),
         order: match iteration.effective_direction(key.direction) {
             helix_ast::index::RangeIndexDirection::Asc => helix_ast::traversal::Order::Asc,
@@ -16,6 +19,9 @@ pub(crate) fn range_ordering(
 }
 
 pub(crate) fn node_range_ordering(plan: &ir::NodeAccessPlan) -> properties::DeliveredOrdering {
+    if matches!(plan, ir::NodeAccessPlan::HybridSearch { .. }) {
+        return properties::DeliveredOrdering::ByKeys(ir::HybridSearchPlan::output_order());
+    }
     match exec::node_secondary_set(plan) {
         Some(
             exec::ExecNodeSecondarySetPlan::Range(driver)
@@ -26,6 +32,9 @@ pub(crate) fn node_range_ordering(plan: &ir::NodeAccessPlan) -> properties::Deli
 }
 
 pub(crate) fn edge_range_ordering(plan: &ir::EdgeAccessPlan) -> properties::DeliveredOrdering {
+    if matches!(plan, ir::EdgeAccessPlan::HybridSearch { .. }) {
+        return properties::DeliveredOrdering::ByKeys(ir::HybridSearchPlan::output_order());
+    }
     match exec::edge_secondary_set(plan) {
         Some(
             exec::ExecEdgeSecondarySetPlan::Range(driver)
@@ -123,6 +132,10 @@ pub(crate) fn executable_range_ordering(
                 exec::ExecEdgeSecondarySetPlan::Range(driver)
                 | exec::ExecEdgeSecondarySetPlan::OrderedIntersect { driver, .. },
         }) => range_ordering(&driver.key, driver.iteration),
+        exec::ExecAccessPlan::Node(exec::ExecNodeAccessPlan::HybridSearch { .. })
+        | exec::ExecAccessPlan::Edge(exec::ExecEdgeAccessPlan::HybridSearch { .. }) => {
+            properties::DeliveredOrdering::ByKeys(ir::HybridSearchPlan::output_order())
+        }
         _ => properties::DeliveredOrdering::Unordered,
     }
 }

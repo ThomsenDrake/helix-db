@@ -20,7 +20,7 @@ use db::query_service::{
 use db::{HelixDB, HelixDbSource, ProcessLocalDatabaseToken};
 use helix_ast::batch;
 use helix_ast::index::IndexSpec;
-use helix_ast::query::{QueryRequest, QueryRequestType};
+use helix_ast::query::{QueryRequest, QueryRequestType, QueryValue};
 use helix_ast::traversal;
 use helix_db_testkit::fixtures::QueryCorpusAdapter;
 use helix_db_testkit::transport_corpus::{
@@ -284,32 +284,50 @@ fn transport_response_preserves_ranked_public_element_metadata() {
                     1.5,
                 )])),
             ),
+            (
+                NonEmptyString::new("rrf").expect("return name is non-empty"),
+                ReturnedValue::Present(ExecutionValue::Stream(vec![row(
+                    ElementRef::Node(5),
+                    "$rrf_score",
+                    0.03125,
+                )])),
+            ),
         ]),
     })
     .expect("ranked execution result converts");
 
     assert_eq!(
         response.json_bytes(),
-        br#"{"distance":[{"$distance":0.25,"$id":7}],"score":[{"$id":9,"$score":1.5}]}"#
+        br#"{"distance":[{"$distance":0.25,"$id":7}],"rrf":[{"$id":5,"$rrf_score":0.03125}],"score":[{"$id":9,"$score":1.5}]}"#
     );
 }
 
 #[test]
 fn vector_input_errors_are_client_failures_but_physical_errors_are_internal() {
     let invalid_inputs = [
-        db::error::HelixDbError::InvalidDimension {
-            expected: 3,
-            got: 2,
-        },
-        db::error::HelixDbError::InvalidVectorComponent { index: 1 },
-        db::error::HelixDbError::VectorComponentMagnitudeExceeded {
-            metric: db::search::vector::VectorDistanceMetric::Euclidean,
-            dimension: 3,
-            component_index: 1,
-            observed_magnitude: 4.0,
-            inclusive_maximum: 3.0,
-        },
-        db::error::HelixDbError::ZeroNormCosineVector,
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::DimensionMismatch(
+                db::search::vector::VectorDimensionMismatch {
+                    expected: 3,
+                    actual: 2,
+                },
+            ),
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::NonFiniteComponent { index: 1 },
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::ComponentMagnitudeExceeded {
+                metric: db::search::vector::VectorDistanceMetric::Euclidean,
+                dimension: 3,
+                component_index: 1,
+                observed_magnitude: 4.0,
+                inclusive_maximum: 3.0,
+            },
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::ZeroNormCosineVector,
+        ),
     ];
     for error in invalid_inputs {
         let error = QueryServiceError::Db(error);
@@ -320,19 +338,29 @@ fn vector_input_errors_are_client_failures_but_physical_errors_are_internal() {
     }
 
     let invalid_inputs = [
-        db::error::HelixDbError::InvalidDimension {
-            expected: 3,
-            got: 2,
-        },
-        db::error::HelixDbError::InvalidVectorComponent { index: 1 },
-        db::error::HelixDbError::VectorComponentMagnitudeExceeded {
-            metric: db::search::vector::VectorDistanceMetric::Manhattan,
-            dimension: 3,
-            component_index: 1,
-            observed_magnitude: 4.0,
-            inclusive_maximum: 3.0,
-        },
-        db::error::HelixDbError::ZeroNormCosineVector,
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::DimensionMismatch(
+                db::search::vector::VectorDimensionMismatch {
+                    expected: 3,
+                    actual: 2,
+                },
+            ),
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::NonFiniteComponent { index: 1 },
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::ComponentMagnitudeExceeded {
+                metric: db::search::vector::VectorDistanceMetric::Manhattan,
+                dimension: 3,
+                component_index: 1,
+                observed_magnitude: 4.0,
+                inclusive_maximum: 3.0,
+            },
+        ),
+        db::error::HelixDbError::InvalidVector(
+            db::search::vector::VectorValidationError::ZeroNormCosineVector,
+        ),
     ];
     for error in invalid_inputs {
         assert_eq!(
@@ -363,6 +391,219 @@ fn vector_input_errors_are_client_failures_but_physical_errors_are_internal() {
             tonic::Code::Internal
         );
     }
+}
+
+/// A query vector or a written vector property that an Active vector index
+/// rejects reaches the client with a fixed HTTP status and body and a fixed
+/// gRPC status, code metadata and message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_vectors_reach_clients_with_a_fixed_status_code_and_message() {
+    use helix_ast::index::VectorDistanceMetric;
+    use helix_ast::value::PropertyInput;
+
+    const LABEL: &str = "PinnedVector";
+    let db = fresh_database("transport-vector-validation-errors").await;
+    for (property, metric) in [
+        ("euclidean", VectorDistanceMetric::Euclidean),
+        ("cosine", VectorDistanceMetric::Cosine),
+        ("manhattan", VectorDistanceMetric::Manhattan),
+    ] {
+        let receipt = db
+            .query(QueryRequest::write(
+                batch::write_batch()
+                    .var_as(
+                        "operation",
+                        traversal::g().create_index_if_not_exists(IndexSpec::node_vector(
+                            LABEL,
+                            property,
+                            std::num::NonZeroUsize::new(3).unwrap(),
+                            metric,
+                            None::<String>,
+                        )),
+                    )
+                    .returning(["operation"]),
+            ))
+            .await
+            .unwrap();
+        let operation_id = receipt["operation"]["operation_id"]
+            .as_str()
+            .expect("an accepted build names its operation")
+            .to_owned();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let status = db
+                    .query(QueryRequest::read(
+                        batch::read_batch()
+                            .var_as(
+                                "status",
+                                traversal::g().get_index_operation(operation_id.as_str()),
+                            )
+                            .returning(["status"]),
+                    ))
+                    .await
+                    .unwrap();
+                match status["status"]["status"].as_str() {
+                    Some("succeeded") => break,
+                    Some("queued" | "running") => tokio::task::yield_now().await,
+                    state => panic!("{property} build reached {state:?}"),
+                }
+            }
+        })
+        .await
+        .expect("an empty vector index activates within thirty seconds");
+    }
+
+    let search = |property: &str, vector: &[f32]| {
+        QueryRequest::read(
+            batch::read_batch()
+                .var_as(
+                    "ids",
+                    traversal::g()
+                        .vector_search_nodes_with(
+                            LABEL,
+                            property,
+                            PropertyInput::from(vector.to_vec()),
+                            1_usize,
+                            None,
+                        )
+                        .id(),
+                )
+                .returning(["ids"]),
+        )
+    };
+    let search_by_parameter = |property: &str, vector: &[f32]| {
+        QueryRequest::read(
+            batch::read_batch()
+                .var_as(
+                    "ids",
+                    traversal::g()
+                        .vector_search_nodes_with(
+                            LABEL,
+                            property,
+                            PropertyInput::param("query"),
+                            1_usize,
+                            None,
+                        )
+                        .id(),
+                )
+                .returning(["ids"]),
+        )
+        .with_parameter_value(
+            "query",
+            QueryValue::Array(vector.iter().copied().map(QueryValue::F32).collect()),
+        )
+    };
+    let insert = |property: &str, vector: &[f32]| {
+        QueryRequest::write(
+            batch::write_batch()
+                .var_as(
+                    "id",
+                    traversal::g()
+                        .add_n(
+                            LABEL,
+                            vec![(property, PropertyInput::from(vector.to_vec()))],
+                        )
+                        .id(),
+                )
+                .returning(["id"]),
+        )
+    };
+    let vectors: [(&str, &str, &[f32], &str, &str); 6] = [
+        (
+            "dimension mismatch",
+            "euclidean",
+            &[1.0, 2.0],
+            "invalid_vector_dimension",
+            "Invalid vector dimension: expected 3, got 2",
+        ),
+        (
+            "not a number",
+            "euclidean",
+            &[1.0, f32::NAN, 3.0],
+            "invalid_vector_component",
+            "Invalid vector component at index 1: value must be finite",
+        ),
+        (
+            "infinite",
+            "cosine",
+            &[1.0, 2.0, f32::NEG_INFINITY],
+            "invalid_vector_component",
+            "Invalid vector component at index 2: value must be finite",
+        ),
+        (
+            "zero-norm cosine",
+            "cosine",
+            &[0.0, -0.0, 0.0],
+            "zero_norm_cosine_vector",
+            "Invalid cosine vector: norm must be non-zero",
+        ),
+        (
+            "Euclidean magnitude",
+            "euclidean",
+            &[1.0, -1e19, 0.0],
+            "vector_component_magnitude_exceeded",
+            "Euclidean vector dimension 3 component 1 magnitude 10000000000000000000 exceeds \
+             inclusive maximum 3765425700000000000",
+        ),
+        (
+            "Manhattan magnitude",
+            "manhattan",
+            &[3e37, 0.0, 0.0],
+            "vector_component_magnitude_exceeded",
+            "Manhattan vector dimension 3 component 0 magnitude \
+             30000000000000000000000000000000000000 exceeds inclusive maximum \
+             28356862000000000000000000000000000000",
+        ),
+    ];
+
+    let service = HelixQueryService::new(Arc::clone(&db));
+    for (path, request) in [
+        ("search", &search as &dyn Fn(&str, &[f32]) -> QueryRequest),
+        ("search by parameter", &search_by_parameter),
+        ("insert", &insert),
+    ] {
+        for (case, property, vector, code, message) in vectors {
+            // No request carries a non-finite query vector this far: the
+            // planner rejects the literal and a parameter cannot be bound.
+            if path != "insert" && !vector.iter().all(|value| value.is_finite()) {
+                continue;
+            }
+            let name = format!("{path}: {case}");
+            let embedded = db.query(request(property, vector)).await.expect_err(&name);
+            assert_eq!(embedded.to_string(), message, "{name}");
+            // The transports name the database as the failure's source.
+            let message = format!("db error: {message}");
+
+            let error = service
+                .execute_query(request(property, vector))
+                .await
+                .expect_err(&name);
+            let response = http::service_error_response(error);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+            let body = to_bytes(response.into_body(), MAX_QUERY_BODY_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"error": code, "msg": message}),
+                "{name}"
+            );
+
+            let error = service
+                .execute_query(request(property, vector))
+                .await
+                .expect_err(&name);
+            let status = grpc::status_from_service_error(error);
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}");
+            assert_eq!(
+                status.metadata().get("helix-error-code").unwrap(),
+                code,
+                "{name}"
+            );
+            assert_eq!(status.message(), message, "{name}");
+        }
+    }
+    db.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -2277,5 +2518,168 @@ async fn batch_past_the_planning_ceiling_answers_429_over_http() {
         .await
         .unwrap();
     assert_eq!(steps["steps"], serde_json::json!(0));
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn query_explain_http_and_grpc_expose_access_choice_and_residuals_without_executing() {
+    let db = Arc::new(
+        HelixDB::open(HelixDbSource::InMemory {
+            database: "query-explain-transport".into(),
+        })
+        .await
+        .unwrap(),
+    );
+    let state = ServerState::new(Arc::clone(&db), None, crate::StorageConfig::Memory);
+    let router = http::router(state.clone());
+    let grpc = grpc::GrpcService::new(state);
+
+    let read = QueryRequest::read(
+        batch::read_batch()
+            .var_as(
+                "edge",
+                traversal::g()
+                    .e_with_label("REL")
+                    .has("namespace", "ns-a")
+                    .has("stableKey", "k-1"),
+            )
+            .returning(["edge"]),
+    );
+    let read_body = serde_json::to_vec(&read).unwrap();
+
+    let unindexed_http = router
+        .clone()
+        .oneshot(
+            HttpRequest::post("/v2/query/explain")
+                .header("content-type", "application/json")
+                .body(Body::from(read_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unindexed_http.status(), StatusCode::OK);
+    let unindexed_bytes = to_bytes(unindexed_http.into_body(), MAX_QUERY_BODY_BYTES)
+        .await
+        .unwrap();
+    let unindexed: serde_json::Value = serde_json::from_slice(&unindexed_bytes).unwrap();
+    assert_eq!(unindexed["accesses"][0]["strategy"], "label_scan");
+    assert_eq!(
+        unindexed["accesses"][0]["residual_predicates"],
+        serde_json::json!(["namespace = ?", "stableKey = ?"])
+    );
+
+    let grpc_reply = crate::grpc::pb::helix_db_server_server::HelixDbServer::explain_query(
+        &grpc,
+        tonic::Request::new(grpc::pb::QueryJsonRequest {
+            body: read_body.clone().into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    let unindexed_grpc: serde_json::Value = serde_json::from_slice(&grpc_reply.body).unwrap();
+    assert_eq!(unindexed_grpc["accesses"], unindexed["accesses"]);
+
+    let receipt = db
+        .query(QueryRequest::write(
+            batch::write_batch()
+                .var_as(
+                    "idx",
+                    traversal::g().create_index_if_not_exists(
+                        helix_ast::index::IndexSpec::edge_equality("REL", "stableKey"),
+                    ),
+                )
+                .returning(["idx"]),
+        ))
+        .await
+        .unwrap();
+    let operation_id = receipt["idx"]["operation_id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let status = db
+                .query(QueryRequest::read(
+                    batch::read_batch()
+                        .var_as("status", traversal::g().get_index_operation(&operation_id))
+                        .returning(["status"]),
+                ))
+                .await
+                .unwrap();
+            if status["status"]["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let indexed_http = router
+        .clone()
+        .oneshot(
+            HttpRequest::post("/v2/query/explain")
+                .header("content-type", "application/json")
+                .body(Body::from(read_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(indexed_http.status(), StatusCode::OK);
+    let indexed_bytes = to_bytes(indexed_http.into_body(), MAX_QUERY_BODY_BYTES)
+        .await
+        .unwrap();
+    let indexed: serde_json::Value = serde_json::from_slice(&indexed_bytes).unwrap();
+    assert_eq!(indexed["accesses"][0]["strategy"], "equality_index");
+    assert_eq!(
+        indexed["accesses"][0]["indexes"],
+        serde_json::json!([{"kind": "equality", "property": "stableKey", "unique": false}])
+    );
+    assert_eq!(
+        indexed["accesses"][0]["residual_predicates"],
+        serde_json::json!(["namespace = ?"])
+    );
+
+    let write = QueryRequest::write(
+        batch::write_batch()
+            .var_as(
+                "created",
+                traversal::g().add_n("Explained", vec![("name", "never-written")]),
+            )
+            .returning(["created"]),
+    );
+    let write_body = serde_json::to_vec(&write).unwrap();
+    let write_explain = router
+        .clone()
+        .oneshot(
+            HttpRequest::post("/v2/query/explain")
+                .header("content-type", "application/json")
+                .body(Body::from(write_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_explain.status(), StatusCode::OK);
+
+    let durable_reject = router
+        .oneshot(
+            HttpRequest::post("/v2/query/explain")
+                .header("content-type", "application/json")
+                .header("x-helix-await-durable", "true")
+                .body(Body::from(write_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(durable_reject.status(), StatusCode::BAD_REQUEST);
+
+    let count = db
+        .query(QueryRequest::read(
+            batch::read_batch()
+                .var_as("count", traversal::g().n_with_label("Explained").count())
+                .returning(["count"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(count["count"], serde_json::json!(0));
     db.close().await.unwrap();
 }

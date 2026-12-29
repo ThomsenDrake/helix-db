@@ -1,14 +1,19 @@
 import {
+  AccessDiagnostic,
   BindingProjection,
   Client,
   CypherExplanation,
   CypherResponse,
   DateTime,
   GrepPattern,
+  HybridTextArm,
+  HybridVectorArm,
   ParamSchema,
+  QueryExplanation,
   QueryParamType,
   QueryRequest,
   ReadBatch,
+  SelectedIndex,
   SqlMappings,
   StatementRequest,
   Traversal,
@@ -121,6 +126,24 @@ readBatch().varAs("hits", g().eWithLabel("CITES").grep("CITES", "note", GrepPatt
 // @ts-expect-error grep needs a node or edge stream
 g().grep("Doc", "body", GrepPattern.literal("x"));
 
+const hybridVector = HybridVectorArm.of("embedding", [1, 0], 10);
+const hybridText = HybridTextArm.of("body", "graph", 10);
+const hybridSourceNodes: Traversal<"nodes", "read"> = g().hybridSearchNodes("Doc", hybridVector, hybridText, 5, { rrfK: 10 });
+const hybridSourceEdges: Traversal<"edges", "read"> = g().hybridSearchEdges("CITES", hybridVector, hybridText, 5);
+const hybridWithinNodes: Traversal<"nodes", "read"> = g().nWithLabel("Doc").hybridSearch("Doc", hybridVector, hybridText, 5);
+const hybridWithinEdges: Traversal<"edges", "read"> = g().eWithLabel("CITES").hybridSearch("CITES", hybridVector, hybridText, 5);
+readBatch().varAs("hits", hybridSourceNodes.limit(2));
+void [hybridSourceEdges, hybridWithinNodes, hybridWithinEdges];
+
+// @ts-expect-error hybridSearch needs a node or edge stream
+g().hybridSearch("Doc", hybridVector, hybridText, 5);
+
+// @ts-expect-error hybridSearch cannot follow a terminal step
+g().nWithLabel("Doc").count().hybridSearch("Doc", hybridVector, hybridText, 5);
+
+// @ts-expect-error rrfK is a number
+g().hybridSearchNodes("Doc", hybridVector, hybridText, 5, { rrfK: "60" });
+
 // @ts-expect-error write traversal is rejected by read batches
 readBatch().varAs("created", g().addN("User", {}));
 
@@ -145,6 +168,19 @@ QueryRequest.read(writeBatch());
 
 // @ts-expect-error write requests require a nominal write batch
 QueryRequest.write(readBatch());
+
+export async function queryExplainApi(client: Client) {
+  const request = QueryRequest.read(
+    readBatch().varAs("edges", g().eWithLabel("REL").has("namespace", "ns").has("stableKey", "k1")).returning(["edges"]),
+  );
+  const explanation: QueryExplanation = await client.explainQuery(request);
+  const accesses: AccessDiagnostic[] | undefined = explanation.accesses;
+  const firstIndex: SelectedIndex | undefined = accesses?.[0]?.indexes?.[0];
+  const warmed: QueryExplanation | undefined = await client.requestBuilder().warmOnly().query(request).explain();
+  // @ts-expect-error builder explanations must be checked before use
+  const unchecked: QueryExplanation = await client.requestBuilder().query(request).explain();
+  return { explanation, accesses, firstIndex, warmed, unchecked };
+}
 
 export async function cypherApi(client: Client) {
   const request: StatementRequest = client.requestBuilder().writerOnly().shouldAwaitDurability(false).cypher("RETURN $x AS x", { x: 1n });

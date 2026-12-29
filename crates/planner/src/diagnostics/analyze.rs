@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::access;
 use super::{
-    DeepTraversalInsight, MissingIndexInsight, PlannerDiagnostics, PlannerInsight,
-    PlannerStatistics, PredicatePropertySet, SecondaryIndexKind, UnboundedScanInsight,
-    MAX_PLANNER_INSIGHTS,
+    AccessDiagnostic, DeepTraversalInsight, MissingIndexInsight, PlannerDiagnostics,
+    PlannerInsight, PlannerStatistics, PredicatePropertySet, SecondaryIndexKind,
+    UnboundedScanInsight, MAX_PLANNER_INSIGHTS,
 };
 use crate::{analysis, catalog, context, exec, ir, rules};
 
@@ -14,6 +15,7 @@ pub(super) struct Analyzer<'a> {
     statistics: PlannerStatistics,
     missing_indexes: BTreeMap<MissingIndexKey, usize>,
     unbounded_scans: BTreeMap<UnboundedScanKey, usize>,
+    accesses: Vec<AccessDiagnostic>,
     maximum_traversal_depth: usize,
 }
 
@@ -24,6 +26,7 @@ impl<'a> Analyzer<'a> {
             statistics: PlannerStatistics::default(),
             missing_indexes: BTreeMap::new(),
             unbounded_scans: BTreeMap::new(),
+            accesses: Vec::new(),
             maximum_traversal_depth: 0,
         }
     }
@@ -35,6 +38,7 @@ impl<'a> Analyzer<'a> {
         PlannerDiagnostics {
             statistics: self.statistics,
             insights,
+            accesses: self.accesses,
         }
     }
 
@@ -121,6 +125,18 @@ impl<'a> Analyzer<'a> {
                     .and_modify(|occurrences| *occurrences = occurrences.saturating_add(1))
                     .or_insert(1);
             });
+        let mut access_sites = lineages.access_sites;
+        for step in steps {
+            let position = lineages
+                .positions
+                .position(step.id)
+                .expect("every step has a position");
+            self.accesses.extend(
+                std::mem::take(&mut access_sites[position])
+                    .into_iter()
+                    .map(access::AccessSite::finish),
+            );
+        }
     }
 
     fn analyze_op(
@@ -132,7 +148,7 @@ impl<'a> Analyzer<'a> {
     ) {
         match &step.op {
             exec::ExecOp::Access { plan } => self.analyze_access(plan),
-            exec::ExecOp::Count { .. } => {}
+            exec::ExecOp::Count { plan } => self.analyze_count(plan),
             exec::ExecOp::KvRead(read) => self.analyze_kv_read(read),
             exec::ExecOp::Expand { .. } => {
                 self.statistics.expansions = self.statistics.expansions.saturating_add(1);
@@ -179,11 +195,16 @@ impl<'a> Analyzer<'a> {
                 self.statistics.for_each = self.statistics.for_each.saturating_add(1);
                 self.analyze_steps(body.steps(), body.execution_program(), operator_depth, 0);
             }
+            exec::ExecOp::IndexMembership { plan } => {
+                if let Some(residual) = &plan.residual {
+                    self.attach_residual_to_accesses(step, residual, lineages);
+                }
+            }
             exec::ExecOp::Distinct
-            | exec::ExecOp::IndexMembership { .. }
             | exec::ExecOp::Grep { .. }
             | exec::ExecOp::VectorSearch { .. }
             | exec::ExecOp::TextSearch { .. }
+            | exec::ExecOp::HybridSearch { .. }
             | exec::ExecOp::Project { .. }
             | exec::ExecOp::Aggregate { .. }
             | exec::ExecOp::Variable { .. }
@@ -367,6 +388,13 @@ impl<'a> Analyzer<'a> {
                             .text_searches
                             .saturating_add(1);
                     }
+                    // One vector and one text search, so diagnostics and
+                    // telemetry keep their shape.
+                    exec::ExecNodeAccessPlan::HybridSearch { .. } => {
+                        let accesses = &mut self.statistics.node_accesses;
+                        accesses.vector_searches = accesses.vector_searches.saturating_add(1);
+                        accesses.text_searches = accesses.text_searches.saturating_add(1);
+                    }
                     exec::ExecNodeAccessPlan::Empty
                     | exec::ExecNodeAccessPlan::FromParam { .. }
                     | exec::ExecNodeAccessPlan::FromVar { .. } => {}
@@ -449,6 +477,13 @@ impl<'a> Analyzer<'a> {
                             .edge_accesses
                             .text_searches
                             .saturating_add(1);
+                    }
+                    // One vector and one text search, so diagnostics and
+                    // telemetry keep their shape.
+                    exec::ExecEdgeAccessPlan::HybridSearch { .. } => {
+                        let accesses = &mut self.statistics.edge_accesses;
+                        accesses.vector_searches = accesses.vector_searches.saturating_add(1);
+                        accesses.text_searches = accesses.text_searches.saturating_add(1);
                     }
                     exec::ExecEdgeAccessPlan::Empty
                     | exec::ExecEdgeAccessPlan::FromParam { .. }
@@ -639,6 +674,28 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn attach_residual_to_accesses(
+        &self,
+        step: &exec::ExecStep,
+        predicate: &ir::PredicatePlan,
+        lineages: &mut StepLineages<'_>,
+    ) {
+        let [dependency] = step.dependencies.as_slice() else {
+            return;
+        };
+        let Some(lineage) = lineages.resolve(*dependency) else {
+            return;
+        };
+        lineage.access_sources.iter().for_each(|source| {
+            let Some(position) = lineages.positions.position(*source) else {
+                return;
+            };
+            lineages.access_sites[position]
+                .iter_mut()
+                .for_each(|site| site.push_residual(predicate.predicate()));
+        });
+    }
+
     fn analyze_filter(
         &mut self,
         step: &exec::ExecStep,
@@ -662,6 +719,14 @@ impl<'a> Analyzer<'a> {
                 .predicate_properties
                 .extend(predicate_properties.iter().cloned());
         });
+        lineage.access_sources.iter().for_each(|source| {
+            let Some(position) = lineages.positions.position(*source) else {
+                return;
+            };
+            lineages.access_sites[position]
+                .iter_mut()
+                .for_each(|site| site.push_residual(predicate.predicate()));
+        });
 
         let AccessLineageScope::Uniform(scope) = &lineage.scope else {
             return;
@@ -683,6 +748,91 @@ impl<'a> Analyzer<'a> {
                     .and_modify(|occurrences| *occurrences = occurrences.saturating_add(1))
                     .or_insert(1);
             });
+    }
+
+    /// A streamed count evaluates its filters inside its own cursor instead
+    /// of plan steps, so a filter chain over a scan is read here and reports
+    /// what a filter step over that scan would: the properties an unbounded
+    /// scan filters on, and the indexes that would bound it.
+    fn analyze_count(&mut self, plan: &exec::ExecCountPlan) {
+        let exec::ExecCountPlan::Stream(stream) = plan else {
+            return;
+        };
+        let mut predicates = Vec::new();
+        let mut cursor = &stream.cursor;
+        let scope = loop {
+            cursor = match cursor {
+                exec::ExecCountCursorPlan::Filter { input, predicate } => {
+                    predicates.push(predicate);
+                    input
+                }
+                exec::ExecCountCursorPlan::NodeFullScan => {
+                    break AccessScope {
+                        element: catalog::ElementKind::Node,
+                        label: None,
+                    };
+                }
+                exec::ExecCountCursorPlan::EdgeFullScan => {
+                    break AccessScope {
+                        element: catalog::ElementKind::Edge,
+                        label: None,
+                    };
+                }
+                exec::ExecCountCursorPlan::NodeLabelBitmap(label) => {
+                    break AccessScope {
+                        element: catalog::ElementKind::Node,
+                        label: Some(label.clone()),
+                    };
+                }
+                exec::ExecCountCursorPlan::EdgeLabelBitmap(label) => {
+                    break AccessScope {
+                        element: catalog::ElementKind::Edge,
+                        label: Some(label.clone()),
+                    };
+                }
+                // Other cursors read an index, a bounded input or a
+                // composite that plan steps never form over a bare scan.
+                _ => return,
+            };
+        };
+        if predicates.is_empty() {
+            return;
+        }
+        if matches!(stream.window.take, exec::ExecCountTake::All) {
+            let predicate_properties =
+                predicates
+                    .iter()
+                    .fold(BTreeSet::new(), |mut properties, predicate| {
+                        collect_predicate_properties(predicate.predicate(), &mut properties);
+                        properties
+                    });
+            self.unbounded_scans
+                .entry(UnboundedScanKey {
+                    element: scope.element.into(),
+                    label: scope.label.clone(),
+                    predicate_properties: PredicatePropertySet::new(predicate_properties),
+                })
+                .and_modify(|occurrences| *occurrences = occurrences.saturating_add(1))
+                .or_insert(1);
+        }
+        predicates.into_iter().for_each(|predicate| {
+            let Some(label) = effective_filter_label(&scope, predicate.predicate()) else {
+                return;
+            };
+            rules::missing_index_candidates(scope.element, &label, predicate.predicate(), self.ctx)
+                .into_iter()
+                .for_each(|candidate| {
+                    self.missing_indexes
+                        .entry(MissingIndexKey {
+                            element: scope.element.into(),
+                            label: label.clone(),
+                            property: candidate.property,
+                            kind: candidate.kind.into(),
+                        })
+                        .and_modify(|occurrences| *occurrences = occurrences.saturating_add(1))
+                        .or_insert(1);
+                });
+        });
     }
 
     fn finish_insights(&mut self) -> Vec<PlannerInsight> {
@@ -739,6 +889,7 @@ fn traversal_depth_for_op(op: &exec::ExecOp, parent_depth: usize) -> usize {
         | exec::ExecOp::Count { .. }
         | exec::ExecOp::VectorSearch { .. }
         | exec::ExecOp::TextSearch { .. }
+        | exec::ExecOp::HybridSearch { .. }
         | exec::ExecOp::Limit { .. }
         | exec::ExecOp::Skip { .. }
         | exec::ExecOp::Range { .. }
@@ -805,13 +956,7 @@ fn branch_maximum_traversal_increment(plan: &exec::ExecBranchPlan) -> usize {
 }
 
 fn effective_repeat_iterations(plan: &exec::ExecRepeatPlan) -> usize {
-    let early_bound = match &plan.stop {
-        ir::RepeatStopPlan::Times { count } | ir::RepeatStopPlan::TimesOrUntil { count, .. } => {
-            count.get()
-        }
-        ir::RepeatStopPlan::MaxDepthOnly | ir::RepeatStopPlan::Until { .. } => plan.max_depth.get(),
-    };
-    early_bound.min(plan.max_depth.get())
+    plan.stop.max_iterations(plan.max_depth).get()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -826,6 +971,7 @@ struct AccessScope {
 enum AccessLineageScope {
     Uniform(AccessScope),
     Mixed,
+    Unscoped,
 }
 
 /// Access facts that survive operators which preserve the current stream.
@@ -833,6 +979,7 @@ enum AccessLineageScope {
 struct AccessLineage {
     scope: AccessLineageScope,
     unbounded_sources: BTreeSet<exec::ExecStepId>,
+    access_sources: BTreeSet<exec::ExecStepId>,
 }
 
 /// One selected unbounded source and the value-free predicate facts attached
@@ -855,6 +1002,8 @@ struct StepLineages<'s> {
     visiting: Vec<bool>,
     /// The unbounded scan, if any, each step selects.
     unbounded_sites: Vec<Option<UnboundedScanSite>>,
+    /// The selected accesses, if any, each step produces.
+    access_sites: Vec<Vec<access::AccessSite>>,
 }
 
 impl<'s> StepLineages<'s> {
@@ -872,12 +1021,70 @@ impl<'s> StepLineages<'s> {
                 })
             })
             .collect();
+        let mut access_sites: Vec<Vec<access::AccessSite>> = by_position
+            .iter()
+            .map(|step| access::from_exec_op(&step.op))
+            .collect();
+        let mut consumer_counts = vec![0usize; by_position.len()];
+        by_position
+            .iter()
+            .flat_map(|step| step.dependencies.iter())
+            .filter_map(|dependency| positions.position(*dependency))
+            .for_each(|position| {
+                consumer_counts[position] = consumer_counts[position].saturating_add(1);
+            });
+        for (position, step) in by_position.iter().enumerate() {
+            let exec::ExecOp::Merge {
+                mode: exec::ExecMergeMode::Concat,
+            } = &step.op
+            else {
+                continue;
+            };
+            if step.dependencies.is_empty() {
+                continue;
+            }
+            let mut dep_positions = Vec::with_capacity(step.dependencies.len());
+            let mut element = None;
+            let mut all_exclusive_multi_gets = true;
+            for dependency in &step.dependencies {
+                let Some(dep_position) = positions.position(*dependency) else {
+                    all_exclusive_multi_gets = false;
+                    break;
+                };
+                if consumer_counts[dep_position] != 1 {
+                    all_exclusive_multi_gets = false;
+                    break;
+                }
+                let exec::ExecOp::KvRead(exec::KvReadPlan::MultiGet(batch)) =
+                    &by_position[dep_position].op
+                else {
+                    all_exclusive_multi_gets = false;
+                    break;
+                };
+                let dep_element = element_for_keyspace(batch.keyspace());
+                if let Some(expected) = element
+                    && expected != dep_element
+                {
+                    all_exclusive_multi_gets = false;
+                    break;
+                }
+                element = Some(dep_element);
+                dep_positions.push(dep_position);
+            }
+            if all_exclusive_multi_gets && let Some(element) = element {
+                dep_positions
+                    .into_iter()
+                    .for_each(|dep_position| access_sites[dep_position].clear());
+                access_sites[position] = vec![access::point_lookup(element, true)];
+            }
+        }
         Self {
             positions,
             memo: vec![None; steps.len()],
             visiting: vec![false; steps.len()],
             steps: by_position,
             unbounded_sites,
+            access_sites,
         }
     }
 
@@ -900,13 +1107,15 @@ impl<'s> StepLineages<'s> {
     fn lineage_for_step(&mut self, position: usize) -> Option<AccessLineage> {
         let step = self.steps[position];
         match &step.op {
-            exec::ExecOp::Access { plan } => scope_for_access(plan).map(|scope| AccessLineage {
-                scope: AccessLineageScope::Uniform(scope),
+            exec::ExecOp::Access { plan } => Some(AccessLineage {
+                scope: scope_for_access(plan)
+                    .map_or(AccessLineageScope::Unscoped, AccessLineageScope::Uniform),
                 unbounded_sources: self.unbounded_sites[position]
                     .is_some()
                     .then_some(step.id)
                     .into_iter()
                     .collect(),
+                access_sources: BTreeSet::from([step.id]),
             }),
             exec::ExecOp::KvRead(exec::KvReadPlan::RangeScan { keyspace, .. }) => {
                 Some(AccessLineage {
@@ -919,8 +1128,18 @@ impl<'s> StepLineages<'s> {
                         .then_some(step.id)
                         .into_iter()
                         .collect(),
+                    access_sources: BTreeSet::from([step.id]),
                 })
             }
+            exec::ExecOp::KvRead(
+                exec::KvReadPlan::Get { .. }
+                | exec::KvReadPlan::MultiGet(_)
+                | exec::KvReadPlan::PrefixScan { .. },
+            ) => Some(AccessLineage {
+                scope: AccessLineageScope::Unscoped,
+                unbounded_sources: BTreeSet::new(),
+                access_sources: BTreeSet::from([step.id]),
+            }),
             exec::ExecOp::Merge {
                 mode:
                     exec::ExecMergeMode::Union
@@ -932,6 +1151,41 @@ impl<'s> StepLineages<'s> {
                     .map(|dependency| self.resolve(*dependency))
                     .collect(),
             ),
+            exec::ExecOp::Merge {
+                mode: exec::ExecMergeMode::Concat,
+            } => {
+                if !self.access_sites[position].is_empty() {
+                    Some(AccessLineage {
+                        scope: AccessLineageScope::Unscoped,
+                        unbounded_sources: BTreeSet::new(),
+                        access_sources: BTreeSet::from([step.id]),
+                    })
+                } else {
+                    combine_lineages(
+                        step.dependencies
+                            .iter()
+                            .map(|dependency| self.resolve(*dependency))
+                            .collect(),
+                    )
+                }
+            }
+            exec::ExecOp::HybridSearch { .. } => {
+                let input = match step.dependencies.as_slice() {
+                    [dependency] => self.resolve(*dependency),
+                    _ => None,
+                };
+                Some(match input {
+                    Some(mut lineage) => {
+                        lineage.access_sources = BTreeSet::from([step.id]);
+                        lineage
+                    }
+                    None => AccessLineage {
+                        scope: AccessLineageScope::Unscoped,
+                        unbounded_sources: BTreeSet::new(),
+                        access_sources: BTreeSet::from([step.id]),
+                    },
+                })
+            }
             exec::ExecOp::Filter { .. }
             | exec::ExecOp::IndexMembership { .. }
             | exec::ExecOp::Grep { .. }
@@ -950,12 +1204,7 @@ impl<'s> StepLineages<'s> {
                 };
                 self.resolve(*dependency)
             }
-            exec::ExecOp::KvRead(
-                exec::KvReadPlan::Get { .. }
-                | exec::KvReadPlan::MultiGet(_)
-                | exec::KvReadPlan::PrefixScan { .. },
-            )
-            | exec::ExecOp::Expand { .. }
+            exec::ExecOp::Expand { .. }
             | exec::ExecOp::Count { .. }
             | exec::ExecOp::Project { .. }
             | exec::ExecOp::Aggregate { .. }
@@ -965,9 +1214,6 @@ impl<'s> StepLineages<'s> {
             | exec::ExecOp::ShortestPath { .. }
             | exec::ExecOp::Mutation { .. }
             | exec::ExecOp::IndexDdl { .. }
-            | exec::ExecOp::Merge {
-                mode: exec::ExecMergeMode::Concat,
-            }
             | exec::ExecOp::ForEach { .. } => None,
         }
     }
@@ -981,6 +1227,7 @@ fn unbounded_scan_scope(op: &exec::ExecOp) -> Option<AccessScope> {
         | exec::ExecOp::Count { .. }
         | exec::ExecOp::VectorSearch { .. }
         | exec::ExecOp::TextSearch { .. }
+        | exec::ExecOp::HybridSearch { .. }
         | exec::ExecOp::Filter { .. }
         | exec::ExecOp::IndexMembership { .. }
         | exec::ExecOp::Grep { .. }
@@ -1040,7 +1287,8 @@ fn unbounded_access_scope(access: &exec::ExecAccessPlan) -> Option<AccessScope> 
             | exec::ExecNodeAccessPlan::SecondarySet { .. }
             | exec::ExecNodeAccessPlan::Substring { .. }
             | exec::ExecNodeAccessPlan::VectorSearch { .. }
-            | exec::ExecNodeAccessPlan::TextSearch { .. },
+            | exec::ExecNodeAccessPlan::TextSearch { .. }
+            | exec::ExecNodeAccessPlan::HybridSearch { .. },
         )
         | exec::ExecAccessPlan::Edge(
             exec::ExecEdgeAccessPlan::Empty
@@ -1055,7 +1303,8 @@ fn unbounded_access_scope(access: &exec::ExecAccessPlan) -> Option<AccessScope> 
             | exec::ExecEdgeAccessPlan::SecondarySet { .. }
             | exec::ExecEdgeAccessPlan::Substring { .. }
             | exec::ExecEdgeAccessPlan::VectorSearch { .. }
-            | exec::ExecEdgeAccessPlan::TextSearch { .. },
+            | exec::ExecEdgeAccessPlan::TextSearch { .. }
+            | exec::ExecEdgeAccessPlan::HybridSearch { .. },
         )
         | exec::ExecAccessPlan::Limited(_) => None,
     }
@@ -1117,14 +1366,16 @@ fn scope_for_access(access: &exec::ExecAccessPlan) -> Option<AccessScope> {
             | exec::ExecNodeAccessPlan::FromParam { .. }
             | exec::ExecNodeAccessPlan::FromVar { .. }
             | exec::ExecNodeAccessPlan::VectorSearch { .. }
-            | exec::ExecNodeAccessPlan::TextSearch { .. },
+            | exec::ExecNodeAccessPlan::TextSearch { .. }
+            | exec::ExecNodeAccessPlan::HybridSearch { .. },
         )
         | exec::ExecAccessPlan::Edge(
             exec::ExecEdgeAccessPlan::Empty
             | exec::ExecEdgeAccessPlan::FromParam { .. }
             | exec::ExecEdgeAccessPlan::FromVar { .. }
             | exec::ExecEdgeAccessPlan::VectorSearch { .. }
-            | exec::ExecEdgeAccessPlan::TextSearch { .. },
+            | exec::ExecEdgeAccessPlan::TextSearch { .. }
+            | exec::ExecEdgeAccessPlan::HybridSearch { .. },
         ) => None,
     }
 }
@@ -1158,7 +1409,8 @@ fn node_access_label(access: &exec::ExecAccessPlan) -> Option<&ir::NonEmptyStrin
         | exec::ExecNodeAccessPlan::FromVar { .. }
         | exec::ExecNodeAccessPlan::AllScan
         | exec::ExecNodeAccessPlan::VectorSearch { .. }
-        | exec::ExecNodeAccessPlan::TextSearch { .. } => None,
+        | exec::ExecNodeAccessPlan::TextSearch { .. }
+        | exec::ExecNodeAccessPlan::HybridSearch { .. } => None,
     }
 }
 
@@ -1191,11 +1443,14 @@ fn edge_access_label(access: &exec::ExecAccessPlan) -> Option<&ir::NonEmptyStrin
         | exec::ExecEdgeAccessPlan::FromVar { .. }
         | exec::ExecEdgeAccessPlan::AllScan
         | exec::ExecEdgeAccessPlan::VectorSearch { .. }
-        | exec::ExecEdgeAccessPlan::TextSearch { .. } => None,
+        | exec::ExecEdgeAccessPlan::TextSearch { .. }
+        | exec::ExecEdgeAccessPlan::HybridSearch { .. } => None,
     }
 }
 
-fn node_secondary_set_label(set: &exec::ExecNodeSecondarySetPlan) -> Option<&ir::NonEmptyString> {
+pub(super) fn node_secondary_set_label(
+    set: &exec::ExecNodeSecondarySetPlan,
+) -> Option<&ir::NonEmptyString> {
     match set {
         exec::ExecNodeSecondarySetPlan::Empty => None,
         exec::ExecNodeSecondarySetPlan::Bitmap(bitmap) => node_bitmap_label(bitmap),
@@ -1222,7 +1477,9 @@ fn node_secondary_set_label(set: &exec::ExecNodeSecondarySetPlan) -> Option<&ir:
     }
 }
 
-fn edge_secondary_set_label(set: &exec::ExecEdgeSecondarySetPlan) -> Option<&ir::NonEmptyString> {
+pub(super) fn edge_secondary_set_label(
+    set: &exec::ExecEdgeSecondarySetPlan,
+) -> Option<&ir::NonEmptyString> {
     match set {
         exec::ExecEdgeSecondarySetPlan::Empty => None,
         exec::ExecEdgeSecondarySetPlan::Bitmap(bitmap) => edge_bitmap_label(bitmap),
@@ -1275,7 +1532,7 @@ fn edge_bitmap_lookup_count(bitmap: &exec::ExecEdgeBitmapExpr) -> usize {
     }
 }
 
-fn node_bitmap_label(bitmap: &exec::ExecNodeBitmapExpr) -> Option<&ir::NonEmptyString> {
+pub(super) fn node_bitmap_label(bitmap: &exec::ExecNodeBitmapExpr) -> Option<&ir::NonEmptyString> {
     match bitmap {
         exec::ExecNodeBitmapExpr::PointRead { key, .. }
         | exec::ExecNodeBitmapExpr::BatchedUnionRead { key, .. } => Some(&key.label),
@@ -1289,7 +1546,7 @@ fn node_bitmap_label(bitmap: &exec::ExecNodeBitmapExpr) -> Option<&ir::NonEmptyS
     }
 }
 
-fn edge_bitmap_label(bitmap: &exec::ExecEdgeBitmapExpr) -> Option<&ir::NonEmptyString> {
+pub(super) fn edge_bitmap_label(bitmap: &exec::ExecEdgeBitmapExpr) -> Option<&ir::NonEmptyString> {
     match bitmap {
         exec::ExecEdgeBitmapExpr::PointRead { key, .. }
         | exec::ExecEdgeBitmapExpr::BatchedUnionRead { key, .. } => Some(&key.label),
@@ -1318,6 +1575,7 @@ fn combine_lineages(lineages: Vec<Option<AccessLineage>>) -> Option<AccessLineag
                         combined.scope = AccessLineageScope::Mixed;
                     }
                     combined.unbounded_sources.extend(next.unbounded_sources);
+                    combined.access_sources.extend(next.access_sources);
                     combined
                 }
                 None => next,
@@ -1329,7 +1587,7 @@ fn combine_lineages(lineages: Vec<Option<AccessLineage>>) -> Option<AccessLineag
     Some(combined)
 }
 
-fn collect_predicate_properties(
+pub(super) fn collect_predicate_properties(
     predicate: &helix_ast::expr::Predicate,
     properties: &mut BTreeSet<ir::NonEmptyString>,
 ) {
@@ -1455,7 +1713,7 @@ fn effective_filter_label(
     }
 }
 
-const fn element_for_keyspace(keyspace: exec::ElementKeyspace) -> catalog::ElementKind {
+pub(super) const fn element_for_keyspace(keyspace: exec::ElementKeyspace) -> catalog::ElementKind {
     match keyspace {
         exec::ElementKeyspace::NodeProperty => catalog::ElementKind::Node,
         exec::ElementKeyspace::EdgeEndpoints => catalog::ElementKind::Edge,
