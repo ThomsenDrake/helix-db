@@ -11,6 +11,7 @@ use helix_ast::{
     batch, graph::NodeRef, query::QueryRequest, traversal, value::PropertyInput,
     value::PropertyValue,
 };
+use helix_db_testkit::gated_wal::GatedWalStore;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 
@@ -18,7 +19,7 @@ use super::publication::{NextTarget, PublicationOutcome, QueuePublisher};
 use super::publication_tests::batch_limits;
 use super::tests::{
     add_text, all_keys, conflict_next_commit, node_count, open, publisher_with_limits, queue,
-    queued, release_within_operand_bound, target, text_of,
+    queued, release_within_operand_bound, target, text_of, DEFAULT_WAL_FLUSH_MS,
 };
 use super::QueueTarget;
 use crate::config::{
@@ -31,7 +32,6 @@ use crate::encoding::v2::keys::{ManagedIndexKey, ScopedKey};
 use crate::encoding::v2::values::indexes::operation_queue::{QueueFamily, QueuedOperationId};
 use crate::error::{ActiveTextMutationResource, HelixDbError};
 use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
-use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
 use crate::HelixDB;
 
 fn publisher(db: &HelixDB) -> &Arc<QueuePublisher> {
@@ -1041,11 +1041,12 @@ async fn text_publication_continues_from_its_last_commit_and_rereads_after_an_er
 
 #[tokio::test]
 async fn text_publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_uncertain_commit() {
-    let gate = Arc::new(GatedWalStore::new());
+    let gate = Arc::new(GatedWalStore::default());
     let db = open(
         "text-retained-uncommitted",
         Arc::clone(&gate) as Arc<dyn ObjectStore>,
-        queued(IndexOperationQueueTuning::default()),
+        queued(IndexOperationQueueTuning::default())
+            .with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS),
     )
     .await;
     install(&db, None).await;
@@ -1123,7 +1124,10 @@ async fn text_publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_
     // keeps no queue.
     set(&db, entity, "body", "fig").await;
     set(&db, entity, "body", "lime").await;
-    gate.uploads.send_replace(WalUploads::Failing);
+    // A migration's own upload, failing first, would close the writer before
+    // the publication commits.
+    db.wait_for_background_migrations().await;
+    gate.fail();
     assert_eq!(
         narrow.publish_once(target).await.unwrap(),
         PublicationOutcome::Retry

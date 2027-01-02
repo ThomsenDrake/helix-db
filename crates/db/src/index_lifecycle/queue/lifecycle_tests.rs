@@ -23,6 +23,7 @@ use super::publication::PublicationOutcome;
 use super::publication_tests::batch_limits;
 use super::tests::{
     open, publisher_with_limits, queue, queued, release_within_operand_bound, rows, target,
+    DEFAULT_WAL_FLUSH_MS,
 };
 use super::text_publication_tests::{distinct_terms, tight_publication_config};
 use super::QueueTarget;
@@ -640,10 +641,10 @@ async fn restart_during_a_bulk_build_finishes_it_and_recovers_queued_operations(
 /// found the two records the same, no later status reads the durable one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_status_reports_the_bulk_stage_until_leaving_it_is_durable() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
     const BOUND: Duration = Duration::from_secs(60);
 
-    let store = Arc::new(GatedWalStore::new());
+    let store = Arc::new(GatedWalStore::default());
     let db = open(
         "bulk-build-durable-status",
         Arc::clone(&store) as Arc<dyn ObjectStore>,
@@ -668,7 +669,7 @@ async fn a_status_reports_the_bulk_stage_until_leaving_it_is_durable() {
     assert!(reports.bulk_stage_sightings(id).is_some());
     // Nothing after this uploads: the steps that leave the bulk stage are
     // applied and not durable.
-    store.uploads.send_replace(WalUploads::Held);
+    store.hold();
     drop(paused);
     let applied_left = async || {
         let snapshot = db.inner_db().snapshot().unwrap();
@@ -700,7 +701,7 @@ async fn a_status_reports_the_bulk_stage_until_leaving_it_is_durable() {
         assert!(reports.bulk_stage_sightings(id).is_some());
     }
 
-    store.uploads.send_replace(WalUploads::Open);
+    store.release();
     assert_eq!(wait_terminal(&db, &operation).await, "succeeded");
     status(&db, &operation).await;
     assert_eq!(reports.bulk_stage_sightings(id), None);
@@ -716,11 +717,10 @@ async fn a_status_reports_the_bulk_stage_until_leaving_it_is_durable() {
 /// release that cannot open the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_status_that_began_before_a_step_left_the_bulk_stage_reports_it() {
-    use crate::index_lifecycle::vector::StatusGate;
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
     const BOUND: Duration = Duration::from_secs(60);
 
-    let store = Arc::new(GatedWalStore::new());
+    let store = Arc::new(GatedWalStore::default());
     let db = Arc::new(
         open(
             "bulk-build-status-began-early",
@@ -748,23 +748,18 @@ async fn a_status_that_began_before_a_step_left_the_bulk_stage_reports_it() {
     assert_eq!(reports.bulk_stage_sightings(id), None);
 
     // A status takes its first look at the sightings and stops there.
-    let gate = Arc::new(StatusGate {
-        arrived: tokio::sync::Semaphore::new(0),
-        open: tokio::sync::Semaphore::new(0),
-    });
-    *reports.status_gate.lock() = Some(Arc::clone(&gate));
+    let gate = reports.seam();
+    gate.gate_status_reads(true);
     let reported = tokio::spawn({
         let (db, operation) = (Arc::clone(&db), operation.clone());
         async move { status(&db, &operation).await }
     });
-    tokio::time::timeout(BOUND, gate.arrived.acquire())
+    tokio::time::timeout(BOUND, gate.status_read_arrived())
         .await
-        .expect("the status reaches its first look")
-        .unwrap()
-        .forget();
+        .expect("the status reaches its first look");
 
     // Meanwhile the build's steps leave the bulk stage, and none uploads.
-    store.uploads.send_replace(WalUploads::Held);
+    store.hold();
     drop(paused);
     let applied_left = async || {
         let snapshot = db.inner_db().snapshot().unwrap();
@@ -788,7 +783,7 @@ async fn a_status_that_began_before_a_step_left_the_bulk_stage_reports_it() {
     }
 
     // The status reads the records now, and reports what is stored.
-    gate.open.add_permits(1);
+    gate.open_status_read();
     let reported = tokio::time::timeout(BOUND, reported)
         .await
         .expect("the status ends")
@@ -799,8 +794,8 @@ async fn a_status_that_began_before_a_step_left_the_bulk_stage_reports_it() {
         serde_json::json!({"path": "bulk"})
     );
 
-    *reports.status_gate.lock() = None;
-    store.uploads.send_replace(WalUploads::Open);
+    gate.gate_status_reads(false);
+    store.release();
     assert_eq!(wait_terminal(&db, &operation).await, "succeeded");
     status(&db, &operation).await;
     assert_eq!(reports.bulk_stage_sightings(id), None);
@@ -814,10 +809,10 @@ async fn a_status_that_began_before_a_step_left_the_bulk_stage_reports_it() {
 /// lands the status says the build aborts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_status_reports_the_bulk_stage_until_an_abort_is_durable() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
     const BOUND: Duration = Duration::from_secs(60);
 
-    let store = Arc::new(GatedWalStore::new());
+    let store = Arc::new(GatedWalStore::default());
     let db = Arc::new(
         open(
             "bulk-build-abort-status",
@@ -845,7 +840,7 @@ async fn a_status_reports_the_bulk_stage_until_an_abort_is_durable() {
     assert_eq!(reports.bulk_stage_sightings(id), None);
 
     // The abort is applied, and nothing after this uploads.
-    store.uploads.send_replace(WalUploads::Held);
+    store.hold();
     let aborting = tokio::spawn({
         let db = Arc::clone(&db);
         async move {
@@ -880,7 +875,7 @@ async fn a_status_reports_the_bulk_stage_until_an_abort_is_durable() {
         assert_eq!(reports.bulk_stage_sightings(id), None);
     }
 
-    store.uploads.send_replace(WalUploads::Open);
+    store.release();
     tokio::time::timeout(BOUND, aborting)
         .await
         .expect("the abort ends once its upload lands")
@@ -898,17 +893,13 @@ async fn a_status_reports_the_bulk_stage_until_an_abort_is_durable() {
 /// once its queue drains.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bulk_build_that_loses_its_wal_tail_discards_its_rows_and_builds_again() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
     const NAME: &str = "bulk-build-lost-wal-tail";
     const BOUND: Duration = Duration::from_secs(60);
 
-    let store = Arc::new(GatedWalStore::new());
-    let db = open(
-        NAME,
-        Arc::clone(&store) as Arc<dyn ObjectStore>,
-        bulk_config(),
-    )
-    .await;
+    let store = Arc::new(GatedWalStore::default());
+    let config = || bulk_config().with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS);
+    let db = open(NAME, Arc::clone(&store) as Arc<dyn ObjectStore>, config()).await;
     let (ids, mut state) = seed_vectors(&db, 120).await;
     let (operation, target, held) =
         create_held(&db, unpartitioned_vector_spec(), QueueFamily::Vector, 1).await;
@@ -933,7 +924,7 @@ async fn a_bulk_build_that_loses_its_wal_tail_discards_its_rows_and_builds_again
         "scan",
         "the crash interrupts the write pass"
     );
-    store.uploads.send_replace(WalUploads::Held);
+    store.hold();
     drop(paused);
     let deadline = Instant::now() + BOUND;
     while progress(&db).await == durable {
@@ -951,7 +942,7 @@ async fn a_bulk_build_that_loses_its_wal_tail_discards_its_rows_and_builds_again
         open(
             NAME,
             Arc::new(store.restarted()) as Arc<dyn ObjectStore>,
-            bulk_config(),
+            config(),
         ),
     )
     .await
@@ -1503,11 +1494,12 @@ async fn builds_under_continuous_writes_match_cold_builds_once_the_queue_drains(
 /// redo the steps and still equal cold builds once their queues drain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn builds_resume_from_their_last_durable_step_after_losing_their_wal_tail() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
     const NAME: &str = "build-lost-wal-tail";
     const BOUND: Duration = Duration::from_secs(60);
 
-    let store = Arc::new(GatedWalStore::new());
+    let store = Arc::new(GatedWalStore::default());
+    let config = || config().with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS);
     let db = open(NAME, Arc::clone(&store) as Arc<dyn ObjectStore>, config()).await;
     let mut documents = Documents::default();
     documents.add(&db, (0..120).map(seeded).collect()).await;
@@ -1548,7 +1540,7 @@ async fn builds_resume_from_their_last_durable_step_after_losing_their_wal_tail(
     for id in ids {
         durable.push(progress(&db, id).await);
     }
-    store.uploads.send_replace(WalUploads::Held);
+    store.hold();
     drop(permits);
     let deadline = Instant::now() + BOUND;
     for (id, durable) in ids.into_iter().zip(&durable) {
@@ -1564,6 +1556,23 @@ async fn builds_resume_from_their_last_durable_step_after_losing_their_wal_tail(
     // The crash: the old writer never uploads again.
     drop(db);
 
+    // Read through a reader, which redoes no step: a writer may run the next
+    // one as soon as it opens.
+    let reader = HelixDB::open_reader_with_object_store_for_tests(
+        NAME,
+        Arc::new(store.restarted()) as Arc<dyn ObjectStore>,
+    )
+    .await
+    .expect("a reader opens over the crashed writer");
+    for (id, durable) in ids.into_iter().zip(&durable) {
+        assert_eq!(
+            progress(&reader, id).await,
+            *durable,
+            "{id:?} is stored at its last durable step"
+        );
+    }
+    reader.close().await.unwrap();
+
     let db = tokio::time::timeout(
         BOUND,
         open(
@@ -1575,9 +1584,8 @@ async fn builds_resume_from_their_last_durable_step_after_losing_their_wal_tail(
     .await
     .expect("a new writer opens over the crashed one");
     for (id, durable) in ids.into_iter().zip(&durable) {
-        assert_eq!(
-            progress(&db, id).await,
-            *durable,
+        assert!(
+            progress(&db, id).await.entities >= durable.entities,
             "{id:?} resumes from its last durable step"
         );
     }
@@ -1700,12 +1708,14 @@ async fn build_then_drain_places_every_node_as_the_unskipped_run_does() {
 
         let target = target(&db, QueueFamily::Vector).await;
         if replace {
-            crate::search::vector::REPLACE_REPLAYS
-                .scope((), drain(&db, target))
-                .await;
-        } else {
-            drain(&db, target).await;
+            db.index_queue_publisher()
+                .expect("the writer runs a publisher")
+                .planning_cache()
+                .seam()
+                .search()
+                .set_exact_replay(crate::search::vector::seam::ExactReplay::Replace);
         }
+        drain(&db, target).await;
         assert!(queue(&db, QueueFamily::Vector).await.is_none());
         for consistency in [SearchConsistency::Strong, SearchConsistency::Eventual] {
             assert_exact_vectors(&db, &state, consistency).await;
@@ -2033,7 +2043,7 @@ async fn graph_writes_run_through_a_vector_drop_and_never_reach_its_generation()
 /// a rebuilt index serves the final documents.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drops_finish_after_losing_their_wal_tail_in_every_cleanup_stage() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
     const BOUND: Duration = Duration::from_secs(60);
 
     let crashes: [(&str, step_pause::StepMatcher); 3] = [
@@ -2058,9 +2068,10 @@ async fn drops_finish_after_losing_their_wal_tail_in_every_cleanup_stage() {
             )
         }),
     ];
+    let narrow = || narrow_cleanup_config().with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS);
     for (stage, crash_step) in crashes {
         let name = format!("drop-lost-wal-tail-{stage}");
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = open(&name, Arc::clone(&store) as Arc<dyn ObjectStore>, config()).await;
         let (ids, mut state) = seed_vectors(&db, 80).await;
         let operation = create(&db, vector_spec()).await;
@@ -2068,12 +2079,7 @@ async fn drops_finish_after_losing_their_wal_tail_in_every_cleanup_stage() {
         drain(&db, target(&db, QueueFamily::Vector).await).await;
         db.close().await.unwrap();
 
-        let db = open(
-            &name,
-            Arc::clone(&store) as Arc<dyn ObjectStore>,
-            narrow_cleanup_config(),
-        )
-        .await;
+        let db = open(&name, Arc::clone(&store) as Arc<dyn ObjectStore>, narrow()).await;
         let pause = StepPause::arm(db.inner_db().as_ref(), crash_step);
         let drop_operation = drop_index(&db, vector_spec()).await.unwrap();
         tokio::time::timeout(BOUND, pause.reached())
@@ -2092,7 +2098,7 @@ async fn drops_finish_after_losing_their_wal_tail_in_every_cleanup_stage() {
             .get_index_operation(DataScope::LegacyUnscoped, id)
             .await
             .unwrap();
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         pause.release();
         let deadline = Instant::now() + BOUND;
         while db
@@ -2117,7 +2123,7 @@ async fn drops_finish_after_losing_their_wal_tail_in_every_cleanup_stage() {
             open(
                 &name,
                 Arc::clone(&restarted) as Arc<dyn ObjectStore>,
-                narrow_cleanup_config(),
+                narrow(),
             ),
         )
         .await
@@ -2153,11 +2159,12 @@ async fn drops_finish_after_losing_their_wal_tail_in_every_cleanup_stage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_entry_whose_commit_is_not_durable_is_not_armed() {
     use crate::index_lifecycle::dropped;
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
     const BOUND: Duration = Duration::from_secs(60);
 
     let name = "unarmed-entry-lost-wal-tail";
-    let store = Arc::new(GatedWalStore::new());
+    let store = Arc::new(GatedWalStore::default());
+    let config = || config().with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS);
     let db = open(name, Arc::clone(&store) as Arc<dyn ObjectStore>, config()).await;
     seed_vectors(&db, 16).await;
     let operation = create(&db, vector_spec()).await;
@@ -2179,7 +2186,7 @@ async fn an_entry_whose_commit_is_not_durable_is_not_armed() {
         .await
         .expect("the held drop flushes")
         .unwrap();
-    store.uploads.send_replace(WalUploads::Held);
+    store.hold();
     pause.release();
     let entries = tokio::time::timeout(BOUND, async {
         loop {
@@ -3959,7 +3966,7 @@ async fn a_retry_or_abort_committed_after_a_blocker_repair_reserves_fails_the_re
             }
         }
         reservation.begin_commit();
-        let error = crate::index_lifecycle::queue::shared::commit_recorded(
+        let error = crate::transaction::applied::commit(
             transaction,
             db.index_queue_store().shared().begin_commit(changes),
         )

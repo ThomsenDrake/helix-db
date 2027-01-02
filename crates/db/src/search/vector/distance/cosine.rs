@@ -2,10 +2,13 @@
 
 use std::fmt;
 
-use bytemuck::{Pod, Zeroable};
-
+use crate::encoding::v2::values::indexes::vector as vector_values;
 use crate::search::vector::{
-    distance::Distance, item::Item, spaces::simple, unaligned_vector::UnalignedVector,
+    distance::{ActiveVectorSemantics, Distance},
+    item::Item,
+    kernel,
+    unaligned_vector::UnalignedVector,
+    VectorDistanceMetric,
 };
 
 /// Relative half-width per component of the interval [`fast_norm`] proves
@@ -17,7 +20,7 @@ const NORM_TOLERANCE_PER_COMPONENT: f64 = 8.0 * f64::EPSILON;
 /// This is the reference norm: its rounded value is stored in every cosine row
 /// header and re-derived on decode, so [`Cosine::norm_no_header`] must return
 /// exactly `scaled_l2_norm(v).min(f64::from(f32::MAX)) as f32` for every input.
-fn scaled_l2_norm(vector: &UnalignedVector<f32>) -> f64 {
+fn scaled_l2_norm(vector: &UnalignedVector) -> f64 {
     let mut scale = 0.0f64;
     let mut scaled_sum = 1.0f64;
 
@@ -83,9 +86,9 @@ fn scaled_l2_norm(vector: &UnalignedVector<f32>) -> f64 {
 /// Non-finite input yields a non-finite `fast` and is rejected rather than
 /// reasoned about. A zero vector gives `fast = tolerance = +0.0`, matching the
 /// reference's `+0.0`.
-fn fast_norm(vector: &UnalignedVector<f32>) -> Option<f32> {
+fn fast_norm(vector: &UnalignedVector) -> Option<f32> {
     let clamp_to_f32 = |norm: f64| norm.min(f64::from(f32::MAX)) as f32;
-    let fast = simple::squared_l2_norm(vector).sqrt();
+    let fast = kernel::squared_l2_norm(vector).sqrt();
     let tolerance = fast * (vector.len() as f64 + 1.0) * NORM_TOLERANCE_PER_COMPONENT;
     let low = clamp_to_f32(fast - tolerance);
     let high = clamp_to_f32(fast + tolerance);
@@ -93,7 +96,7 @@ fn fast_norm(vector: &UnalignedVector<f32>) -> Option<f32> {
 }
 
 /// Computes the fallback cosine score in f64 when the f32 fast path is unsafe.
-fn stable_half_cosine(p: &UnalignedVector<f32>, q: &UnalignedVector<f32>) -> f32 {
+fn stable_half_cosine(p: &UnalignedVector, q: &UnalignedVector) -> f32 {
     assert_eq!(
         p.len(),
         q.len(),
@@ -122,8 +125,7 @@ fn stable_half_cosine(p: &UnalignedVector<f32>, q: &UnalignedVector<f32>) -> f32
 pub enum Cosine {}
 
 /// The header of Cosine item nodes.
-#[repr(C)]
-#[derive(Pod, Zeroable, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct NodeHeaderCosine {
     norm: f32,
 }
@@ -137,23 +139,29 @@ impl fmt::Debug for NodeHeaderCosine {
 
 impl Distance for Cosine {
     type Header = NodeHeaderCosine;
-    type VectorCodec = f32;
 
-    fn name() -> &'static str {
-        "cosine"
-    }
+    const SEMANTICS: ActiveVectorSemantics = ActiveVectorSemantics {
+        metric: VectorDistanceMetric::Cosine,
+        codec: vector_values::ActiveVectorCodec::F32V1,
+        score: vector_values::ActiveScoreSemantic::CosineHalfF32V1,
+        cosine_norm: vector_values::CosineNormPolicyId::RejectZeroScaledL2V1,
+    };
 
-    fn new_header(vector: &UnalignedVector<Self::VectorCodec>) -> Self::Header {
+    fn new_header(vector: &UnalignedVector) -> Self::Header {
         NodeHeaderCosine {
             norm: Self::norm_no_header(vector),
         }
+    }
+
+    fn stored_header(header: &Self::Header) -> f32 {
+        header.norm
     }
 
     #[inline(always)]
     fn distance(p: &Item<Self>, q: &Item<Self>) -> f32 {
         let pn = p.header.norm;
         let qn = q.header.norm;
-        let pq = simple::dot_product(&p.vector, &q.vector);
+        let pq = kernel::dot_product(&p.vector, &q.vector);
         let pnqn = pn * qn;
         if pn > 0.0
             && qn > 0.0
@@ -190,7 +198,7 @@ impl Distance for Cosine {
     /// let huge = UnalignedVector::from_slice(&[f32::MAX, f32::MAX]);
     /// assert_eq!(Cosine::norm_no_header(&huge), f32::MAX);
     /// ```
-    fn norm_no_header(v: &UnalignedVector<Self::VectorCodec>) -> f32 {
+    fn norm_no_header(v: &UnalignedVector) -> f32 {
         fast_norm(v).unwrap_or_else(|| scaled_l2_norm(v).min(f64::from(f32::MAX)) as f32)
     }
 }
@@ -198,11 +206,11 @@ impl Distance for Cosine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::vector::spaces::kernel_agreement::TestRng;
+    use crate::search::vector::kernel::agreement::TestRng;
     use proptest::prelude::*;
 
     /// The pre-vectorisation norm, whose bits every stored header holds.
-    fn reference_norm(vector: &UnalignedVector<f32>) -> f32 {
+    fn reference_norm(vector: &UnalignedVector) -> f32 {
         scaled_l2_norm(vector).min(f64::from(f32::MAX)) as f32
     }
 
@@ -286,7 +294,7 @@ mod tests {
             let scale = 2.0_f64.powi(exponent);
             let scaled = values.map(|value| (f64::from(value) * scale) as f32);
             let vector = UnalignedVector::from_slice(&scaled);
-            let unguarded = simple::squared_l2_norm(&vector).sqrt() as f32;
+            let unguarded = kernel::squared_l2_norm(&vector).sqrt() as f32;
             assert_eq!(f64::from(unguarded) / scale, 16_777_218.0, "2^{exponent}");
             assert_eq!(
                 f64::from(reference_norm(&vector)) / scale,
@@ -512,42 +520,6 @@ mod tests {
                 .map(|value| (f64::from(*value) * scale) as f32)
                 .collect::<Vec<_>>();
             assert_reference_bits(&values);
-        }
-    }
-
-    /// Release measurement: `cargo test --release -p db cosine_norm_throughput
-    /// -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "throughput measurement, run explicitly in release"]
-    fn cosine_norm_throughput() {
-        use std::{hint::black_box, time::Instant};
-
-        let mut rng = TestRng(0x2026_1007);
-        for dimension in [768, 1536] {
-            let vectors = (0..1_000)
-                .map(|_| UnalignedVector::from_vec(rng.vector(dimension)))
-                .collect::<Vec<_>>();
-            let rounds = 200;
-            let time = |norm: &dyn Fn(&UnalignedVector<f32>) -> f32| {
-                let started = Instant::now();
-                for _ in 0..rounds {
-                    for vector in &vectors {
-                        black_box(norm(black_box(vector)));
-                    }
-                }
-                started.elapsed().as_nanos() as f64 / (rounds * vectors.len()) as f64
-            };
-            let reference = time(&reference_norm);
-            let production = time(&Cosine::norm_no_header);
-            let sampled = 200_000;
-            let fallbacks = (0..sampled)
-                .filter(|_| fast_norm(&UnalignedVector::from_vec(rng.vector(dimension))).is_none())
-                .count();
-            println!(
-                "dimension={dimension} reference_ns={reference:.1} production_ns={production:.1} \
-                 speedup={:.1}x fallbacks={fallbacks} sampled={sampled}",
-                reference / production
-            );
         }
     }
 

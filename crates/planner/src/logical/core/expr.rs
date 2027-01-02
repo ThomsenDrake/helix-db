@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use super::barrier::BarrierLogicalOp;
 use super::pure::PureLogicalOp;
 use crate::logical::access::{
-    AccessDistinct, AccessFilter, AccessOrder, AccessPath, AccessPipeline, AccessWindow,
+    AccessDistinct, AccessFilter, AccessOrder, AccessPath, AccessPipeline, AccessStream,
+    AccessWindow,
 };
-use crate::logical::pure::{FilterChain, FilterPushdown, PurePipeline};
+use crate::logical::pure::{FilterChain, PurePipeline};
 use crate::logical::root::{
     RootBranch, RootIndexDdl, RootMutation, RootPipeline, RootRepeat, RootShortestPath,
     StreamAggregate, StreamCardinality, StreamProject, StreamReserved, StreamVariableWrite,
@@ -34,8 +35,6 @@ pub enum LogicalExpr {
     PurePipeline(PurePipeline),
     /// Adjacent residual filters that can be merged into one predicate.
     FilterChain(FilterChain),
-    /// A filter above a safe pure operator that may be transposed below it.
-    FilterPushdown(FilterPushdown),
     /// Residual-free access path candidate.
     AccessPath(AccessPath),
     /// Residual filter applied directly to a residual-free access path.
@@ -74,6 +73,33 @@ pub enum LogicalExpr {
     Barrier(BarrierLogicalOp),
 }
 
+/// Each access stream is the logical expression of the same name.
+///
+/// ```
+/// use helix_planner::ir::{NodeAccessPlan, NodeAccessSourcePlan};
+/// use helix_planner::logical::{AccessPath, AccessStream, LogicalExpr, NodeAccessPath};
+///
+/// let source = NodeAccessSourcePlan::new(NodeAccessPlan::AllScan).unwrap();
+/// let path = AccessPath::Node(NodeAccessPath::new(source));
+///
+/// assert_eq!(
+///     LogicalExpr::from(AccessStream::Path(path.clone())),
+///     LogicalExpr::AccessPath(path)
+/// );
+/// ```
+impl From<AccessStream> for LogicalExpr {
+    fn from(stream: AccessStream) -> Self {
+        match stream {
+            AccessStream::Path(path) => Self::AccessPath(path),
+            AccessStream::Filter(filter) => Self::AccessFilter(filter),
+            AccessStream::Window(window) => Self::AccessWindow(window),
+            AccessStream::Order(order) => Self::AccessOrder(order),
+            AccessStream::Distinct(distinct) => Self::AccessDistinct(distinct),
+            AccessStream::Pipeline(pipeline) => Self::AccessPipeline(pipeline),
+        }
+    }
+}
+
 /// Top-level logical expression family used by optimizer rule scheduling.
 ///
 /// This intentionally mirrors `LogicalExpr` at the variant level. Rules that
@@ -95,8 +121,6 @@ pub enum LogicalExprKind {
     PurePipeline,
     /// `LogicalExpr::FilterChain`.
     FilterChain,
-    /// `LogicalExpr::FilterPushdown`.
-    FilterPushdown,
     /// `LogicalExpr::AccessPath`.
     AccessPath,
     /// `LogicalExpr::AccessFilter`.
@@ -137,14 +161,13 @@ pub enum LogicalExprKind {
 
 impl LogicalExprKind {
     /// All top-level logical expression families.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 24] = [
         Self::Rows,
         Self::GraphPattern,
         Self::Pure,
         Self::VariableSource,
         Self::PurePipeline,
         Self::FilterChain,
-        Self::FilterPushdown,
         Self::AccessPath,
         Self::AccessFilter,
         Self::AccessWindow,
@@ -176,7 +199,6 @@ impl LogicalExpr {
             Self::VariableSource(_) => LogicalExprKind::VariableSource,
             Self::PurePipeline(_) => LogicalExprKind::PurePipeline,
             Self::FilterChain(_) => LogicalExprKind::FilterChain,
-            Self::FilterPushdown(_) => LogicalExprKind::FilterPushdown,
             Self::AccessPath(_) => LogicalExprKind::AccessPath,
             Self::AccessFilter(_) => LogicalExprKind::AccessFilter,
             Self::AccessWindow(_) => LogicalExprKind::AccessWindow,
@@ -210,7 +232,6 @@ impl LogicalExpr {
             | Self::VariableSource(_)
             | Self::PurePipeline(_)
             | Self::FilterChain(_)
-            | Self::FilterPushdown(_)
             | Self::AccessPath(_)
             | Self::AccessFilter(_)
             | Self::AccessWindow(_)

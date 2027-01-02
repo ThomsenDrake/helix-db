@@ -785,12 +785,11 @@ async fn writer_open_fails_closed_on_unowned_queues() {
 /// Proves a reopened writer discovers every queue wherever its tenant sits
 /// in the keyspace.
 ///
-/// Writer open finds tenant queues in one forward-seeking pass over the
-/// tenant keyspace. Queues in the first and last tenant IDs and in adjacent
-/// tenants, between graph rows that sort before them and rows that sort
-/// after them, are charged exactly once; a tenant holding only graph rows
-/// contributes nothing; and queues no canonical record owns reload to be
-/// discarded.
+/// Writer open finds tenant queues by walking the tenant keyspace. Queues in
+/// the first and last tenant IDs and in adjacent tenants, between graph rows
+/// that sort before them and rows that sort after them, are charged exactly
+/// once; a tenant holding only graph rows contributes nothing; and queues no
+/// canonical record owns reload to be discarded.
 #[tokio::test]
 async fn writer_open_discovers_queues_across_the_tenant_keyspace() {
     Box::pin(index_operation_queue_scope_walk_contracts()).await;
@@ -1525,7 +1524,7 @@ async fn commit_operation(db: &HelixDB, target: QueueTarget, operation: &codec::
             std::slice::from_ref(operation),
         )
         .expect("enqueue stages");
-    crate::index_lifecycle::queue::shared::commit_recorded(
+    crate::transaction::applied::commit(
         transaction,
         db.index_queue_store().shared().begin_commit(changes),
     )
@@ -1556,7 +1555,7 @@ async fn acknowledge_in_storage(db: &HelixDB, target: QueueTarget, id: codec::Qu
             &[id],
         )
         .expect("acknowledgement stages");
-    crate::index_lifecycle::queue::shared::commit_recorded(
+    crate::transaction::applied::commit(
         transaction,
         db.index_queue_store().shared().begin_commit(changes),
     )

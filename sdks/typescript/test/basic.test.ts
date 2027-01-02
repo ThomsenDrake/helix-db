@@ -5,6 +5,8 @@ import {
   DateTime,
   EdgeRef,
   GrepPattern,
+  HybridTextArm,
+  HybridVectorArm,
   QueryError,
   QueryValue,
   Expr,
@@ -335,6 +337,35 @@ assert.deepEqual(parsed(vector).entries[0].query.root.project.input.vector_searc
   k: { literal: 5 },
 });
 
+// The `With` forms send a literal vector as the plain forms do: an f32 array,
+// whatever its numbers look like. A typed value or a parameter is sent as given.
+for (const literal of [
+  [1, 0, 0],
+  [1.5, 0.5, 0],
+]) {
+  const nodes = g().nWithLabel("Doc");
+  const edges = g().eWithLabel("LINKS_TO");
+  for (const [runtime, plain] of [
+    [g().vectorSearchNodesWith("Doc", "embedding", literal, 5), g().vectorSearchNodes("Doc", "embedding", literal, 5)],
+    [g().vectorSearchEdgesWith("LINKS_TO", "embedding", literal, 5), g().vectorSearchEdges("LINKS_TO", "embedding", literal, 5)],
+    [nodes.vectorSearchWith("Doc", "embedding", literal, 5), nodes.vectorSearch("Doc", "embedding", literal, 5)],
+    [edges.vectorSearchWith("LINKS_TO", "embedding", literal, 5), edges.vectorSearch("LINKS_TO", "embedding", literal, 5)],
+  ]) {
+    assert.equal(stringifyJson(runtime.intoAst()), stringifyJson(plain.intoAst()));
+    assert.ok(stringifyJson(runtime.intoAst()).includes(`"query_vector":{"value":{"f32_array":[${literal.join(",")}]}}`));
+  }
+}
+for (const [input, sent] of [
+  [PropertyValue.f32Array([1, 0]), { value: { f32_array: [1, 0] } }],
+  [PropertyInput.param("v"), { expr: { param: "v" } }],
+  [Expr.param("v"), { expr: { param: "v" } }],
+] as const) {
+  assert.deepEqual(
+    parsed(g().vectorSearchNodesWith("Doc", "embedding", input, Expr.param("k")).intoAst()).vector_search_nodes.query_vector,
+    sent,
+  );
+}
+
 const restrictedVector = readBatch().varAs("hits", g().nWithLabel("Doc").vectorSearch("Doc", "embedding", [1, 0, 0], 5));
 assert.deepEqual(parsed(restrictedVector).entries[0].query.root.vector_search_nodes_within, {
   input: {
@@ -408,6 +439,99 @@ assert.deepEqual(
   },
 );
 assert.deepEqual(GrepPattern.regexParam("p").toJSON(), { regex: { text: { expr: { param: "p" } }, case_insensitive: false } });
+
+// Hybrid search always emits `rrf_k` (60 unless set) and nests each arm's own inputs.
+const hybridNodes = readBatch().varAs(
+  "hits",
+  g().hybridSearchNodes("Doc", HybridVectorArm.of("embedding", [1, 0], 50), HybridTextArm.of("body", "graph", 50), 10),
+);
+assert.equal(
+  stringifyJson(parsed(hybridNodes).entries[0].query.root),
+  '{"hybrid_search_nodes":{"label":"Doc","vector":{"property":"embedding","query_vector":{"value":{"f32_array":[1,0]}},"k":{"literal":50}},"text":{"property":"body","query_text":{"value":{"string":"graph"}},"k":{"literal":50}},"rrf_k":60,"limit":{"literal":10}}}',
+);
+// `with` sends a literal vector as an f32 array, whatever its numbers look like.
+for (const literal of [
+  [1, 0],
+  [1.5, 0.5],
+]) {
+  assert.equal(
+    stringifyJson(HybridVectorArm.with("embedding", literal, Expr.param("k"))),
+    `{"property":"embedding","query_vector":{"value":{"f32_array":[${literal.join(",")}]}},"k":{"expr":{"param":"k"}}}`,
+  );
+}
+assert.equal(
+  stringifyJson(HybridVectorArm.with("embedding", PropertyValue.f32Array([1, 0]), 5)),
+  '{"property":"embedding","query_vector":{"value":{"f32_array":[1,0]}},"k":{"literal":5}}',
+);
+const hybridEdges = g().hybridSearchEdges(
+  "MENTIONS",
+  HybridVectorArm.with("embedding", PropertyInput.param("query_vector"), Expr.param("k")),
+  HybridTextArm.with("body", PropertyInput.param("query_text"), 5n),
+  Expr.param("limit"),
+  { rrfK: 10, tenantValue: PropertyInput.param("tenant") },
+);
+assert.equal(hybridEdges.state, "edges");
+assert.deepEqual(parsed(hybridEdges.intoAst()), {
+  hybrid_search_edges: {
+    label: "MENTIONS",
+    tenant_value: { expr: { param: "tenant" } },
+    vector: { property: "embedding", query_vector: { expr: { param: "query_vector" } }, k: { expr: { param: "k" } } },
+    text: { property: "body", query_text: { expr: { param: "query_text" } }, k: { literal: 5 } },
+    rrf_k: 10,
+    limit: { expr: { param: "limit" } },
+  },
+});
+assert.deepEqual(
+  parsed(
+    g()
+      .hybridSearchNodes("Doc", HybridVectorArm.of("embedding", [1], 1), HybridTextArm.of("body", "x", 1), 1, { tenantValue: "acme" })
+      .intoAst(),
+  ).hybrid_search_nodes.tenant_value,
+  { value: { string: "acme" } },
+);
+assert.equal(
+  "tenant_value" in
+    parsed(
+      g()
+        .hybridSearchNodes("Doc", HybridVectorArm.of("e", [1], 1), HybridTextArm.of("b", "x", 1), 1, { tenantValue: null })
+        .intoAst(),
+    ).hybrid_search_nodes,
+  false,
+);
+const hybridWithinNodes = parsed(
+  g()
+    .nWithLabel("Doc")
+    .hybridSearch("Doc", HybridVectorArm.of("embedding", [1, 0], 5), HybridTextArm.of("body", "graph", 5), 3, { rrfK: 1 })
+    .intoAst(),
+).hybrid_search_nodes_within;
+assert.deepEqual(Object.keys(hybridWithinNodes), ["input", "label", "vector", "text", "rrf_k", "limit"]);
+assert.equal("nodes_where" in hybridWithinNodes.input, true);
+assert.equal(hybridWithinNodes.rrf_k, 1);
+const hybridWithinEdges = g()
+  .e(EdgeRef.all())
+  .hybridSearch("MENTIONS", HybridVectorArm.of("embedding", [1, 0], 5), HybridTextArm.of("body", "graph", 5), 3);
+assert.equal(hybridWithinEdges.state, "edges");
+assert.equal(parsed(hybridWithinEdges.intoAst()).hybrid_search_edges_within.rrf_k, 60);
+assert.throws(
+  () =>
+    (g().n(NodeRef.all()).count() as unknown as Traversal<"nodes", "read">).hybridSearch(
+      "Doc",
+      HybridVectorArm.of("embedding", [1], 1),
+      HybridTextArm.of("body", "x", 1),
+      1,
+    ),
+  /hybridSearch requires a node or edge traversal/,
+);
+assert.throws(
+  () =>
+    (g() as unknown as Traversal<"nodes", "read">).hybridSearch(
+      "Doc",
+      HybridVectorArm.of("embedding", [1], 1),
+      HybridTextArm.of("body", "x", 1),
+      1,
+    ),
+  /hybridSearch requires a node or edge traversal/,
+);
 assert.throws(
   () => (g().n(NodeRef.all()).count() as unknown as Traversal<"nodes", "read">).grep("Doc", "body", GrepPattern.literal("x")),
   /node or edge traversal/,
@@ -855,6 +979,15 @@ assert.deepEqual(Object.keys(parsed(addedEdges.vectorSearch("LINKS_TO", "embeddi
   "vector_search_edges_within",
 ]);
 assert.deepEqual(Object.keys(parsed(addedEdges.textSearch("LINKS_TO", "note", "graph", 1).intoAst())), ["text_search_edges_within"]);
+const hybridAfterAddE = addedEdges.hybridSearch(
+  "LINKS_TO",
+  HybridVectorArm.of("embedding", [1, 0], 1),
+  HybridTextArm.of("note", "graph", 1),
+  1,
+);
+const hybridAfterAddEMode: "write" = hybridAfterAddE.mode;
+assert.equal(hybridAfterAddEMode, "write");
+assert.deepEqual(Object.keys(parsed(hybridAfterAddE.intoAst())), ["hybrid_search_edges_within"]);
 const edgeSetState: "edges" = g().e(1).setProperty("rank", 1).state;
 const edgeRemoveState: "edges" = g().e(1).removeProperty("rank").state;
 const addedEdgeSetState: "edges" = addedEdges.setProperty("rank", 1).removeProperty("rank").state;

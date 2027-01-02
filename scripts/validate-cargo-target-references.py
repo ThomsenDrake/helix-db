@@ -84,6 +84,7 @@ V2_SOURCE_FILES = {
     "keys/indexes/direction.rs",
     "keys/indexes/prefix.rs",
     "keys/indexes/property.rs",
+    "keys/indexes/component_hash.rs",
     "keys/indexes/label.rs",
     "keys/indexes/text.rs",
     "keys/indexes/equality/mod.rs",
@@ -96,6 +97,7 @@ V2_SOURCE_FILES = {
     "keys/indexes/range/scans.rs",
     "keys/indexes/vector/mod.rs",
     "keys/indexes/vector/metadata.rs",
+    "keys/indexes/vector/names.rs",
     "keys/indexes/vector/layer0.rs",
     "keys/indexes/vector/items.rs",
     "keys/indexes/vector/entry_candidates.rs",
@@ -385,27 +387,29 @@ def runs_whole_test_targets(command: str) -> bool:
     return True
 
 
-def validate_feature_gated_tests_run(root: Path, catalog: Catalog) -> list[str]:
-    """Require a workflow to run every test target that `--all-targets` skips.
+def validate_named_tests_run(root: Path, catalog: Catalog) -> list[str]:
+    """Require Rust CI to run every test target that only runs by name.
 
-    A reference counts only from a command that runs the whole target: a
-    filtered run of one test leaves the rest of the target unrun. Targets gated
-    on `production-scale` are release-scale soaks run on demand.
+    Those are the targets `--all-targets` skips for their required features,
+    and every db target: Rust CI runs the other crates with `--workspace
+    --exclude db`. A reference counts only from a command that runs the whole
+    target: a filtered run of one test leaves the rest of the target unrun.
+    A nightly or on-demand workflow does not count, as it tests no pull request.
+    Targets gated on `production-scale` are release-scale soaks run on demand.
     """
     referenced = {
         match.group("name")
-        for path in (root / ".github" / "workflows").glob("*.yml")
-        for command in commands(path)
+        for command in commands(root / ".github" / "workflows" / "rust-ci.yml")
         if runs_whole_test_targets(command)
         for match in REFERENCE.finditer(command)
         if match.group("flag") == "--test"
     }
     return [
-        f"{package} test target {name!r} requires {', '.join(features)} "
-        "but no workflow runs the whole target with --test"
+        f"rust-ci.yml does not run the whole {package} test target {name!r} with --test "
+        f"(required features: {', '.join(features) or 'none'})"
         for (package, kind, name), features in sorted(catalog.required_features.items())
         if kind == "test"
-        and features
+        and (features or package == "db")
         and "production-scale" not in features
         and name not in referenced
     ]
@@ -543,7 +547,7 @@ def module_file(declaring: Path, name: str, path: str | None) -> Path | None:
 
 
 def validate_lifecycle_testing_unit_tests(root: Path) -> list[str]:
-    """Keep feature-gated unit tests where the contracts job selects them.
+    """Keep feature-gated unit tests in the modules Rust CI selects by name.
 
     `--all-targets` builds the library without `index-lifecycle-testing`, so a
     workflow runs the library's `lifecycle_testing_tests` modules by name. That
@@ -593,8 +597,6 @@ def validate_fuzz_matrices(root: Path, catalog: Catalog) -> list[str]:
     errors = []
     for path in (root / ".github" / "workflows").glob("*.yml"):
         text = path.read_text()
-        if "cargo fuzz run ${{ matrix.target }}" not in text:
-            continue
         for match in MATRIX_FUZZ.finditer(text):
             directory = match.group("directory")
             target = match.group("target")
@@ -841,7 +843,7 @@ def validate_codec_architecture(root: Path) -> list[str]:
                 "crates/db/src/fuzzing.rs",
                 "crates/db/src/index_lifecycle/cursor_contracts.rs",
                 "crates/db/src/index_lifecycle/tenant_envelope_migration.rs",
-                "crates/db/src/index_lifecycle/vector/driver.rs",
+                "crates/db/src/index_lifecycle/vector/driver/legacy.rs",
                 "crates/db/src/index_lifecycle/vector/publication.rs",
                 "crates/db/src/index_lifecycle_testing.rs",
                 "crates/db/src/merge_operator.rs",
@@ -851,6 +853,8 @@ def validate_codec_architecture(root: Path) -> list[str]:
                 "crates/db/src/search/text/mod.rs",
                 "crates/db/src/search/vector/hnsw/index.rs",
                 "crates/db/src/search/vector/mod.rs",
+                "crates/db/src/search/vector/storage/migration.rs",
+                "crates/db/src/search/vector/storage/migration_tests.rs",
                 "crates/db/src/search/vector/storage/mod.rs",
             }
             or relative_path.startswith("crates/db/src/migrations/")
@@ -875,6 +879,8 @@ def validate_codec_architecture(root: Path) -> list[str]:
             "crates/db/src/migration_parity.rs",
             "crates/db/src/migrations.rs",
             "crates/db/src/search/text/mod.rs",
+            # Test modules, mounted under #[cfg(test)] from their parents.
+            "crates/db/src/search/vector/storage/migration_tests.rs",
         }:
             errors.append(f"{relative_path}: production source calls a legacy fixture encoder")
 
@@ -967,7 +973,7 @@ def main() -> int:
     catalog = load_catalog(root)
     errors = []
     errors.extend(validate_references(root, catalog, automation_files(root)))
-    errors.extend(validate_feature_gated_tests_run(root, catalog))
+    errors.extend(validate_named_tests_run(root, catalog))
     errors.extend(validate_benches_run(root, catalog))
     errors.extend(validate_rust_ci_paths(root))
     errors.extend(validate_lifecycle_testing_unit_tests(root))

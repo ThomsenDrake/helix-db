@@ -38,8 +38,11 @@ fn validate_write_root(root: &AstNode) -> Result<(), error::PlannerError> {
         | AstNode::TextSearchNodes { .. }
         | AstNode::VectorSearchEdges { .. }
         | AstNode::TextSearchEdges { .. }
+        | AstNode::HybridSearchNodes { .. }
+        | AstNode::HybridSearchEdges { .. }
         | AstNode::CreateIndex { .. }
         | AstNode::DropIndex { .. }
+        | AstNode::GetIndexBuild { .. }
         | AstNode::GetIndexOperation { .. }
         | AstNode::RetryIndexOperation { .. }
         | AstNode::AbortIndexOperation { .. }
@@ -71,6 +74,8 @@ fn validate_write_root(root: &AstNode) -> Result<(), error::PlannerError> {
         | AstNode::GrepEdgesWithin { input, .. }
         | AstNode::VectorSearchNodesWithin { input, .. }
         | AstNode::VectorSearchEdgesWithin { input, .. }
+        | AstNode::HybridSearchNodesWithin { input, .. }
+        | AstNode::HybridSearchEdgesWithin { input, .. }
         | AstNode::Limit { input, .. }
         | AstNode::Skip { input, .. }
         | AstNode::Range { input, .. }

@@ -682,10 +682,17 @@ pub enum SearchConsistency {
     /// and never fail for lack of publication; the rest become visible once
     /// the index worker publishes them.
     ///
-    /// Until then those entities are served as last published, so a search,
-    /// whole-index or prefiltered, may return a node or edge that has since
-    /// moved to another tenant partition, changed label, or lost the indexed
-    /// property. [`Self::Strong`] never returns such a row.
+    /// Until then those entities are served as last published: a search,
+    /// whole-index or prefiltered, ranks them by their last published value
+    /// and misses changes not yet published.
+    ///
+    /// A text search returns only nodes and edges whose current record
+    /// still holds a document in the searched partition (the index's label,
+    /// a valid indexed property and the searched tenant); it drops the
+    /// others and fills its limit past them. A vector search may return a
+    /// node or edge that has since moved to another tenant partition,
+    /// changed label, or lost the indexed property.
+    /// [`Self::Strong`] never returns such a row.
     Eventual,
 }
 
@@ -2657,6 +2664,33 @@ mod tests {
             let request = simd_json::from_reader::<_, QueryRequest>(example.as_bytes())
                 .unwrap_or_else(|error| panic!("OpenAPI {name} example is invalid: {error}"));
             assert_eq!(request.request_type(), expected_type);
+        }
+    }
+
+    /// Every code group on the hybrid search guide ends in a JSON request that
+    /// both the owned and the arena parser accept, so the page cannot drift
+    /// from the wire format.
+    #[test]
+    fn hybrid_search_guide_json_examples_are_valid_query_requests() {
+        let page = include_str!("../../../docs/database/helix-db/query-guides/hybrid-search.mdx");
+        let examples: Vec<&str> = page
+            .split("```json JSON\n")
+            .skip(1)
+            .map(|rest| {
+                rest.split_once("\n```")
+                    .expect("JSON example fence is closed")
+                    .0
+            })
+            .collect();
+        assert_eq!(examples.len(), page.matches("<CodeGroup>").count());
+        for example in examples {
+            let request = QueryRequest::from_json_slice(example.as_bytes())
+                .unwrap_or_else(|error| panic!("invalid guide example {example}: {error}"));
+            assert_eq!(request.request_type(), QueryRequestType::Read);
+            assert!(example.contains("\"hybrid_search_nodes"), "{example}");
+            let bump = arena::Bump::new();
+            ArenaQueryRequest::from_json_slice(&bump, example.as_bytes())
+                .unwrap_or_else(|error| panic!("invalid arena guide example {example}: {error}"));
         }
     }
 

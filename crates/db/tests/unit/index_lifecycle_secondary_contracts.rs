@@ -962,18 +962,23 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
                 unreachable!("integer is a range value")
             }
         };
-    assert!(authoritative_range_matches(
-        &db,
-        scope,
-        &range_definition,
-        entity_id,
-        StorageRangeIndexDirection::Asc,
-        &key_value,
-        None,
-        &exact::UnobservedRangeScan,
-    )
-    .await
-    .unwrap());
+    assert_eq!(
+        authoritative_range_matches(
+            &range_definition,
+            db.get(authoritative_property_key(scope, entity))
+                .await
+                .unwrap()
+                .as_ref(),
+            StorageRangeIndexDirection::Asc,
+            &key_value,
+            None,
+            &[],
+            &exact::UnobservedRangeScan,
+        )
+        .unwrap(),
+        RecordCheck::Admitted
+    );
+    let rejected = |unequal| RecordCheck::Rejected { unequal };
     let different =
         match project_range_value(&PropertyValue::I64(8), StorageRangeIndexDirection::Asc) {
             RangeValueProjection::Indexed(value) => value,
@@ -983,33 +988,273 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
                 unreachable!("integer is a range value")
             }
         };
-    assert!(!authoritative_range_matches(
-        &db,
-        scope,
-        &range_definition,
-        entity_id,
-        StorageRangeIndexDirection::Asc,
-        &different,
-        None,
-        &exact::UnobservedRangeScan,
+    assert_eq!(
+        authoritative_range_matches(
+            &range_definition,
+            db.get(authoritative_property_key(scope, entity))
+                .await
+                .unwrap()
+                .as_ref(),
+            StorageRangeIndexDirection::Asc,
+            &different,
+            None,
+            &[],
+            &exact::UnobservedRangeScan,
+        )
+        .unwrap(),
+        rejected(Vec::new())
+    );
+    assert_eq!(
+        authoritative_range_matches(
+            &range_definition,
+            db.get(authoritative_property_key(scope, entity))
+                .await
+                .unwrap()
+                .as_ref(),
+            StorageRangeIndexDirection::Asc,
+            &key_value,
+            Some(&SecondaryRangeQuery::Lower {
+                value: PropertyValue::I64(8),
+                inclusive: true,
+            }),
+            &[],
+            &exact::UnobservedRangeScan,
+        )
+        .unwrap(),
+        rejected(Vec::new())
+    );
+
+    // Residual ranges on other properties are checked on the same record
+    // read: each admits exactly what that property's range index serves.
+    let age = |query| {
+        ResidualCheck::Range(
+            ResidualRange::new("age".to_string(), StorageRangeIndexDirection::Asc, query)
+                .unwrap()
+                .expect("servable residual"),
+        )
+    };
+    // So are equalities whose value no equality index holds: a missing
+    // property reads as null.
+    let age_equals = |value| {
+        ResidualCheck::Equality(
+            ResidualEquality::new("age", value).expect("no index holds the value"),
+        )
+    };
+    let mixed = || PropertyValue::Array(vec![PropertyValue::from("a"), PropertyValue::I64(1)]);
+    let age_between = |lower: i64, upper: i64| {
+        age(Some(SecondaryRangeQuery::Between {
+            lower: PropertyValue::I64(lower),
+            lower_inclusive: true,
+            upper: PropertyValue::I64(upper),
+            upper_inclusive: false,
+        }))
+    };
+    for (age_value, residual, admitted) in [
+        (Some(PropertyValue::I64(3)), vec![age_between(3, 4)], true),
+        (Some(PropertyValue::I64(3)), vec![age_between(4, 5)], false),
+        (Some(PropertyValue::I64(3)), vec![age(None)], true),
+        (
+            Some(PropertyValue::I64(3)),
+            vec![age_between(3, 4), age_between(0, 3)],
+            false,
+        ),
+        // A value of another domain is outside every typed bound, yet an
+        // unbounded residual admits it as the index would serve it.
+        (
+            Some(PropertyValue::String("3".into())),
+            vec![age_between(3, 4)],
+            false,
+        ),
+        (
+            Some(PropertyValue::String("3".into())),
+            vec![age(None)],
+            true,
+        ),
+        // Values the index cannot hold, and missing values, are never admitted.
+        (Some(PropertyValue::Bool(true)), vec![age(None)], false),
+        (Some(PropertyValue::F64(f64::NAN)), vec![age(None)], false),
+        (None, vec![age(None)], false),
+        (None, Vec::new(), true),
+        (None, vec![age_equals(PropertyValue::Null)], true),
+        (
+            Some(PropertyValue::Null),
+            vec![age_equals(PropertyValue::Null)],
+            true,
+        ),
+        (
+            Some(PropertyValue::I64(3)),
+            vec![age_equals(PropertyValue::Null)],
+            false,
+        ),
+        (
+            Some(PropertyValue::F64(f64::NAN)),
+            vec![age_equals(PropertyValue::Null)],
+            false,
+        ),
+        (Some(mixed()), vec![age_equals(mixed())], true),
+        (
+            Some(PropertyValue::I64(3)),
+            vec![age_equals(mixed())],
+            false,
+        ),
+        (None, vec![age_equals(mixed())], false),
+        // Every check must admit the row.
+        (
+            Some(PropertyValue::I64(3)),
+            vec![age(None), age_equals(PropertyValue::Null)],
+            false,
+        ),
+    ] {
+        db.put(
+            authoritative_property_key(scope, entity),
+            crate::encoding::property::encode_properties(
+                &[
+                    Property::string("$label", "User"),
+                    Property::new("score", PropertyValue::I64(7)),
+                ]
+                .into_iter()
+                .chain(age_value.clone().map(|value| Property::new("age", value)))
+                .collect::<Vec<_>>(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            authoritative_range_matches(
+                &range_definition,
+                db.get(authoritative_property_key(scope, entity))
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                StorageRangeIndexDirection::Asc,
+                &key_value,
+                None,
+                &residual,
+                &exact::UnobservedRangeScan,
+            )
+            .unwrap()
+                == RecordCheck::Admitted,
+            admitted,
+            "{age_value:?} {residual:?}"
+        );
+    }
+    // Only the first stored value of the property is compared.
+    for (ages, admitted) in [
+        ([PropertyValue::Null, PropertyValue::I64(3)], true),
+        ([PropertyValue::I64(3), PropertyValue::Null], false),
+    ] {
+        db.put(
+            authoritative_property_key(scope, entity),
+            crate::encoding::property::encode_properties(
+                &[
+                    Property::string("$label", "User"),
+                    Property::new("score", PropertyValue::I64(7)),
+                ]
+                .into_iter()
+                .chain(ages.clone().map(|value| Property::new("age", value)))
+                .collect::<Vec<_>>(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            authoritative_range_matches(
+                &range_definition,
+                db.get(authoritative_property_key(scope, entity))
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                StorageRangeIndexDirection::Asc,
+                &key_value,
+                None,
+                &[age_equals(PropertyValue::Null)],
+                &exact::UnobservedRangeScan,
+            )
+            .unwrap()
+                == RecordCheck::Admitted,
+            admitted,
+            "{ages:?}"
+        );
+    }
+    // A rejected record names every equality it fails, and no range check. A
+    // stale entry fails none of them, as its record is not theirs to judge.
+    db.put(
+        authoritative_property_key(scope, entity),
+        crate::encoding::property::encode_properties(&[
+            Property::string("$label", "User"),
+            Property::new("score", PropertyValue::I64(7)),
+            Property::new("age", PropertyValue::I64(3)),
+        ]),
     )
     .await
-    .unwrap());
-    assert!(!authoritative_range_matches(
-        &db,
-        scope,
-        &range_definition,
-        entity_id,
-        StorageRangeIndexDirection::Asc,
-        &key_value,
-        Some(&SecondaryRangeQuery::Lower {
-            value: PropertyValue::I64(8),
+    .unwrap();
+    for (key_value, unequal) in [(&key_value, vec![1, 2]), (&different, Vec::new())] {
+        assert_eq!(
+            authoritative_range_matches(
+                &range_definition,
+                db.get(authoritative_property_key(scope, entity))
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                StorageRangeIndexDirection::Asc,
+                key_value,
+                None,
+                &[
+                    age_between(4, 5),
+                    age_equals(PropertyValue::Null),
+                    age_equals(mixed()),
+                    age(None),
+                ],
+                &exact::UnobservedRangeScan,
+            )
+            .unwrap(),
+            rejected(unequal),
+        );
+    }
+    // A value an equality index holds, or a NaN, is read from the index and is
+    // never a residual. Of the rest, only a value the index cannot encode is
+    // one writes reject.
+    for value in [PropertyValue::I64(3), PropertyValue::F64(f64::NAN)] {
+        assert_eq!(ResidualEquality::new("age", value), None);
+    }
+    for (value, rejected) in [(PropertyValue::Null, false), (mixed(), true)] {
+        assert_eq!(
+            ResidualEquality::new("age", value.clone())
+                .expect("no index holds the value")
+                .rejected_by_index(),
+            rejected,
+            "{value:?}"
+        );
+    }
+    // A residual the index would serve no row for is no residual at all.
+    for query in [
+        SecondaryRangeQuery::Between {
+            lower: PropertyValue::I64(5),
+            lower_inclusive: true,
+            upper: PropertyValue::I64(3),
+            upper_inclusive: true,
+        },
+        SecondaryRangeQuery::Between {
+            lower: PropertyValue::I64(3),
+            lower_inclusive: true,
+            upper: PropertyValue::String("9".into()),
+            upper_inclusive: true,
+        },
+        SecondaryRangeQuery::Lower {
+            value: PropertyValue::Bool(true),
             inclusive: true,
-        }),
-        &exact::UnobservedRangeScan,
-    )
-    .await
-    .unwrap());
+        },
+    ] {
+        assert_eq!(
+            ResidualRange::new(
+                "age".to_string(),
+                StorageRangeIndexDirection::Asc,
+                Some(query)
+            )
+            .unwrap(),
+            None
+        );
+    }
 
     db.put(
         authoritative_property_key(scope, entity),
@@ -1017,18 +1262,22 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
     )
     .await
     .unwrap();
-    assert!(!authoritative_range_matches(
-        &db,
-        scope,
-        &range_definition,
-        entity_id,
-        StorageRangeIndexDirection::Asc,
-        &key_value,
-        None,
-        &exact::UnobservedRangeScan,
-    )
-    .await
-    .unwrap());
+    assert_eq!(
+        authoritative_range_matches(
+            &range_definition,
+            db.get(authoritative_property_key(scope, entity))
+                .await
+                .unwrap()
+                .as_ref(),
+            StorageRangeIndexDirection::Asc,
+            &key_value,
+            None,
+            &[],
+            &exact::UnobservedRangeScan,
+        )
+        .unwrap(),
+        rejected(Vec::new())
+    );
     db.put(
         authoritative_property_key(scope, entity),
         crate::encoding::property::encode_properties(&[
@@ -1038,18 +1287,22 @@ async fn authoritative_equality_and_range_verification_reject_every_stale_shape(
     )
     .await
     .unwrap();
-    assert!(!authoritative_range_matches(
-        &db,
-        scope,
-        &range_definition,
-        entity_id,
-        StorageRangeIndexDirection::Asc,
-        &key_value,
-        None,
-        &exact::UnobservedRangeScan,
-    )
-    .await
-    .unwrap());
+    assert_eq!(
+        authoritative_range_matches(
+            &range_definition,
+            db.get(authoritative_property_key(scope, entity))
+                .await
+                .unwrap()
+                .as_ref(),
+            StorageRangeIndexDirection::Asc,
+            &key_value,
+            None,
+            &[],
+            &exact::UnobservedRangeScan,
+        )
+        .unwrap(),
+        rejected(Vec::new())
+    );
     db.close().await.unwrap();
 }
 

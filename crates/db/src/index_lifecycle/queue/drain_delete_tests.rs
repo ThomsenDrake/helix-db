@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use helix_db_testkit::gated_wal::GatedWalStore;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 use slatedb::IsolationLevel;
@@ -17,14 +18,16 @@ use super::publication::PublicationOutcome;
 use super::publication_tests::{install_vector, publisher};
 use super::recovery_tests::{enqueue, ledger, queue_target, raw_db, text, vector};
 use super::storage::{QueueStore, StagedAcknowledgement};
-use super::tests::{add_doc, add_text, install_text, open, publisher_with_limits, queue, queued};
+use super::tests::{
+    add_doc, add_text, install_text, open, publisher_with_limits, queue, queued,
+    DEFAULT_WAL_FLUSH_MS,
+};
 use super::QueueTarget;
 use crate::config::{IndexOperationQueueTuning, QueueLayout, SearchIndexBatchLimits};
 use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::values::indexes::operation_queue::{
     QueueFamily, QueueOperand, QueuedOperation,
 };
-use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
 use crate::HelixDB;
 
 /// The kind of one stored entry of a key.
@@ -577,8 +580,11 @@ async fn an_uncertain_delete_that_never_committed_is_not_counted() {
 /// and drains it again.
 #[tokio::test]
 async fn a_delete_lost_with_its_wal_upload_leaves_every_operation_queued() {
-    let gate = Arc::new(GatedWalStore::new());
-    let config = || queued(IndexOperationQueueTuning::default());
+    let gate = Arc::new(GatedWalStore::default());
+    let config = || {
+        queued(IndexOperationQueueTuning::default())
+            .with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS)
+    };
     let db = open(
         "drain-wal-lost",
         Arc::clone(&gate) as Arc<dyn ObjectStore>,
@@ -589,7 +595,10 @@ async fn a_delete_lost_with_its_wal_upload_leaves_every_operation_queued() {
     let first = add_doc(&db, vec![0.0, 0.0], "a").await.unwrap();
     let second = add_doc(&db, vec![1.0, 1.0], "b").await.unwrap();
     let target = super::tests::target(&db, QueueFamily::Vector).await;
-    gate.uploads.send_replace(WalUploads::Failing);
+    // A migration's own upload, failing first, would close the writer before
+    // the publication commits.
+    db.wait_for_background_migrations().await;
+    gate.fail();
     assert_eq!(
         publisher(&db).publish_once(target).await.unwrap(),
         PublicationOutcome::Retry
@@ -626,8 +635,11 @@ async fn a_delete_lost_with_its_wal_upload_leaves_every_operation_queued() {
 /// reloads the whole queue.
 #[tokio::test]
 async fn a_crash_before_the_delete_is_durable_reloads_the_whole_queue() {
-    let gate = Arc::new(GatedWalStore::new());
-    let config = || queued(IndexOperationQueueTuning::default());
+    let gate = Arc::new(GatedWalStore::default());
+    let config = || {
+        queued(IndexOperationQueueTuning::default())
+            .with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS)
+    };
     let db = Arc::new(
         open(
             "drain-crash",
@@ -639,7 +651,7 @@ async fn a_crash_before_the_delete_is_durable_reloads_the_whole_queue() {
     install_vector(&db, None).await;
     let only = add_doc(&db, vec![0.0, 0.0], "a").await.unwrap();
     let target = super::tests::target(&db, QueueFamily::Vector).await;
-    gate.uploads.send_replace(WalUploads::Held);
+    gate.hold();
     let publishing = {
         let db = Arc::clone(&db);
         tokio::spawn(async move { publisher(&db).publish_once(target).await })
