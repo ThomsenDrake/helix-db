@@ -208,7 +208,8 @@ jobs:
       - run: >-
           cargo nextest run --profile ci --locked -p db --examples
           --test backup_gc_filter --test backup_gc_filter_logs
-          --test backup_object_store_source --test edge_stream_drop
+          --test backup_object_store_source --test durable_write_flush
+          --test edge_stream_drop
           --test hybrid_cache_reuse --test mutation_count_visibility
           --test mutation_stream_state --test object_storage_contract
           --test production_contracts --test production_cypher_contracts
