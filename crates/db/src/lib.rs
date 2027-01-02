@@ -1771,7 +1771,8 @@ impl HelixDB {
         object_store: Arc<dyn ObjectStore>,
     ) -> Result<Self> {
         let path = database.into();
-        let config = DbConfig::new();
+        // Commits would otherwise each wait out the 100 ms default.
+        let config = DbConfig::new().with_wal_flush_interval_ms(std::num::NonZeroU64::MIN);
         let settings = config
             .slate()
             .to_writer_settings(config.cache().object_store_cache());
@@ -5088,6 +5089,15 @@ impl HelixDB {
             writer.db(),
             &self.inner.index_queue_store,
             &self.inner.index_operation_backlog,
+            recovery::LoadConcurrency::for_host(
+                config::memory_ceiling_bytes(),
+                self.inner
+                    .config
+                    .db()
+                    .index_operation_queue()
+                    .max_retained_bytes()
+                    .get(),
+            ),
         )
         .await?;
         let summary = loaded.summary;
