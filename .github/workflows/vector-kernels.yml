@@ -7,11 +7,26 @@ on:
       - synchronize
       - reopened
       - ready_for_review
+    # Only kernel code, its test and its build inputs; the weekly run
+    # catches changes elsewhere in crates/db that reach the kernels.
     paths:
       - ".github/workflows/vector-kernels.yml"
       - "Cargo.lock"
-      - "Cargo.toml"
-      - "crates/db/**"
+      - "rust-toolchain.toml"
+      - "crates/db/Cargo.toml"
+      - "crates/db/src/search/vector/**"
+      - "crates/db/tests/unit/vector/distance_neighbors.rs"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/vector-kernels.yml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/db/Cargo.toml"
+      - "crates/db/src/search/vector/**"
+      - "crates/db/tests/unit/vector/distance_neighbors.rs"
+  schedule:
+    - cron: "41 4 * * 2"
   workflow_dispatch:
 
 permissions:
@@ -45,14 +60,12 @@ jobs:
             runner: ubuntu-24.04
             rustflags: -C target-cpu=x86-64 -C target-feature=+sse4.1,+avx,+avx2,+fma
             feature-args: ""
+          # NEON is baseline on aarch64, so Rust CI's arm partitions already
+          # run the native kernel test; only the scalar reference runs here.
           - kernel: aarch64 scalar reference
             runner: ubuntu-24.04-arm
             rustflags: ""
             feature-args: --features force-vector-scalar-kernel
-          - kernel: aarch64 NEON
-            runner: ubuntu-24.04-arm
-            rustflags: -C target-feature=+neon
-            feature-args: ""
     runs-on: ${{ matrix.runner }}
     # Builds the library's unit-test binary before the one kernel test runs.
     timeout-minutes: 30
@@ -67,6 +80,15 @@ jobs:
         # away rather than pass after running nothing.
         run: |
           cargo test -p db --lib ${{ matrix.feature-args }} -- --exact \
-            search::vector::distance_neighbor_tests::distance_neighbors_exercise_metric_and_graph_invariants \
+            search::vector::kernel::tests::distance_neighbors_exercise_metric_and_graph_invariants \
             | tee kernel-test.log
           grep -q "test result: ok. 1 passed" kernel-test.log
+      - name: Call every kernel this CPU supports directly
+        # The dispatched test above runs only the kernel the runner's CPU
+        # selects. These call each x86_64 SIMD kernel the CPU supports (SSE,
+        # AVX, AVX with FMA) against the scalar reference. Rust CI's arm
+        # partitions run the same tests for NEON.
+        if: matrix.feature-args == ''
+        run: |
+          cargo test -p db --lib -- search::vector::kernel:: | tee direct-kernels.log
+          grep -Eq "test result: ok. [1-9][0-9]* passed" direct-kernels.log

@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import {
   Expr,
+  HybridTextArm,
+  HybridVectorArm,
   IndexSpec,
   Order,
   Predicate,
   Projection,
   PropertyInput,
   RangeIndexDirection,
+  TextAnalyzerKind,
   SourcePredicate,
   g,
   readBatch,
@@ -96,6 +99,31 @@ assert.deepEqual(parsed(genericEdgeFilters).root.edge_properties.input.where.inp
   value: { string: "active" },
 });
 
+const nestedHybrid = parsed(
+  g()
+    .n([1])
+    .out("CITES")
+    .has("status", "active")
+    .hybridSearch(
+      "Doc",
+      HybridVectorArm.with("embedding", PropertyInput.param("vector"), 5),
+      HybridTextArm.of("metadata.title", "graph", 5),
+      Expr.param("limit"),
+    )
+    .valueMap(["metadata.externalID", "$rrf_score"]),
+).root.value_map;
+assert.deepEqual(nestedHybrid.properties, ["metadata.externalID", "$rrf_score"]);
+assert.deepEqual(nestedHybrid.input.hybrid_search_nodes_within.input.has.input.out, {
+  input: { nodes: { reference: { ids: [1] } } },
+  label: "CITES",
+});
+assert.deepEqual(nestedHybrid.input.hybrid_search_nodes_within.text, {
+  property: "metadata.title",
+  query_text: { value: { string: "graph" } },
+  k: { literal: 5 },
+});
+assert.deepEqual(nestedHybrid.input.hybrid_search_nodes_within.limit, { expr: { param: "limit" } });
+
 assert.deepEqual(parsed(IndexSpec.nodeRange("User", "age")), {
   node_range: { label: "User", property: "age", direction: "asc" },
 });
@@ -108,5 +136,27 @@ assert.deepEqual(parsed(IndexSpec.nodeRangeDesc("User", "age")), {
 assert.deepEqual(parsed(IndexSpec.edgeRangeDesc("FOLLOWS", "weight")), {
   edge_range: { label: "FOLLOWS", property: "weight", direction: "desc" },
 });
+assert.deepEqual(parsed(IndexSpec.nodeText("Doc", "body")), {
+  node_text: { label: "Doc", property: "body" },
+});
+assert.deepEqual(parsed(IndexSpec.nodeText("Doc", "body", null, TextAnalyzerKind.Standard)), {
+  node_text: { label: "Doc", property: "body" },
+});
+assert.deepEqual(parsed(IndexSpec.nodeText("Doc", "body", "tenant", TextAnalyzerKind.StandardStemEn)), {
+  node_text: {
+    label: "Doc",
+    property: "body",
+    tenant_property: "tenant",
+    analyzer: "standard_stem_en",
+  },
+});
+assert.deepEqual(parsed(IndexSpec.edgeText("REFS", "code", null, TextAnalyzerKind.WhitespaceLowercase)), {
+  edge_text: {
+    label: "REFS",
+    property: "code",
+    analyzer: "whitespace_lowercase",
+  },
+});
+assert.throws(() => IndexSpec.nodeText("Doc", "body", null, "unknown" as unknown as TextAnalyzerKind), TypeError);
 
 console.log("nested-dsl.test.ts passed");

@@ -154,7 +154,12 @@ impl ExecutionContext<'_> {
     ) -> Result<ExecutionValue> {
         let mut source = source::Source::new(self, source::Plan::Access(plan))?;
         let mut out = ExecutionValue::Stream(Vec::new());
+        let mut items = 0_usize;
         while let Some(item) = Box::pin(source.next(self)).await? {
+            if items.is_multiple_of(crate::cooperate::ITEMS_PER_UNIT) {
+                tokio::task::consume_budget().await;
+            }
+            items += 1;
             value::append(&mut out, item)?;
         }
         Ok(out)
@@ -213,6 +218,7 @@ impl ExecutionContext<'_> {
                     | exec::ExecOp::Expand { .. }
                     | exec::ExecOp::VectorSearch { .. }
                     | exec::ExecOp::TextSearch { .. }
+                    | exec::ExecOp::HybridSearch { .. }
                     | exec::ExecOp::Filter { .. }
                     | exec::ExecOp::IndexMembership { .. }
                     | exec::ExecOp::Grep { .. }

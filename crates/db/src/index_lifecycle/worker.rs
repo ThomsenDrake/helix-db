@@ -505,16 +505,26 @@ struct WorkerSupervisorContext {
     #[cfg(feature = "index-lifecycle-testing")]
     lifecycle_metrics: Arc<crate::index_lifecycle_testing::AutomaticLifecycleMetrics>,
     writer_epoch: WriterEpoch,
-    wake: Arc<Notify>,
+    wake: Arc<WakeSignal>,
     shutdown: watch::Receiver<bool>,
 }
 
 /// Supervisor retained by `HelixDBInner` and joined by the close protocol.
 pub(crate) struct IndexWorkerSupervisor {
     writer_epoch: WriterEpoch,
-    wake: Arc<Notify>,
+    wake: Arc<WakeSignal>,
     shutdown: watch::Sender<bool>,
     handle: JoinHandle<()>,
+}
+
+/// What [`IndexWorkerWakeHandle::wake`] signals the worker.
+#[derive(Debug, Default)]
+struct WakeSignal {
+    notify: Notify,
+    /// Whether the worker has nothing in flight and waits for a wake alone,
+    /// with no timer that would scan the queue sooner.
+    #[cfg(test)]
+    idle: watch::Sender<bool>,
 }
 
 /// Cloneable lock-free notification capability for the lifecycle worker.
@@ -523,19 +533,33 @@ pub(crate) struct IndexWorkerSupervisor {
 /// handle whose worker never starts (a reader) wakes nothing.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IndexWorkerWakeHandle {
-    wake: Arc<Notify>,
+    wake: Arc<WakeSignal>,
 }
 
 impl IndexWorkerWakeHandle {
     /// Wakes the worker, or its next wait if it is busy.
     pub(crate) fn wake(&self) {
-        self.wake.notify_one();
+        #[cfg(test)]
+        self.wake.idle.send_replace(false);
+        self.wake.notify.notify_one();
+    }
+
+    /// Waits until the worker has seen every earlier wake and will not scan
+    /// its queue again without another. Exact on a current-thread runtime.
+    #[cfg(test)]
+    pub(crate) async fn idle(&self) {
+        self.wake
+            .idle
+            .subscribe()
+            .wait_for(|idle| *idle)
+            .await
+            .expect("this handle keeps the signal open");
     }
 
     /// Consumes a pending wake, returning whether there was one.
     #[cfg(test)]
     pub(crate) fn take_wake(&self) -> bool {
-        futures::FutureExt::now_or_never(self.wake.notified()).is_some()
+        futures::FutureExt::now_or_never(self.wake.notify.notified()).is_some()
     }
 }
 
@@ -589,7 +613,7 @@ impl IndexWorkerSupervisor {
     /// Idempotently requests shutdown and joins before storage is closed.
     pub(crate) async fn stop(self) {
         let _ = self.shutdown.send(true);
-        self.wake.notify_waiters();
+        self.wake.notify.notify_waiters();
         match self.handle.await {
             Ok(()) => {}
             Err(error) if error.is_cancelled() => {}
@@ -752,7 +776,7 @@ struct WorkerCycleContext<'a> {
     lifecycle_metrics: &'a Arc<crate::index_lifecycle_testing::AutomaticLifecycleMetrics>,
     writer_epoch: WriterEpoch,
     same_epoch_proof: Option<SameEpochRecoveryProof>,
-    wake: &'a Notify,
+    wake: &'a WakeSignal,
 }
 
 async fn run_worker_cycle(
@@ -919,7 +943,7 @@ async fn wait_for_work(
     shutdown: &mut watch::Receiver<bool>,
     tasks: &mut JoinSet<JoinedInFlightTask>,
     targets: &mut HashSet<InFlightTarget>,
-    wake: &Notify,
+    wake: &WakeSignal,
     earliest_deadline: &mut Option<tokio::time::Instant>,
     queued_work: bool,
     sweep_interval: Duration,
@@ -957,20 +981,26 @@ async fn wait_for_work(
                     *earliest_deadline = None;
                 }
             }
-            () = wake.notified() => {}
+            () = wake.notify.notified() => {}
             () = tokio::time::sleep_until(now + delay) => {}
         }
         return Ok(false);
     }
+    let mut woken = std::pin::pin!(wake.notify.notified());
+    #[cfg(test)]
+    wake.idle
+        .send_replace(delay == IDLE_DELAY && !woken.as_mut().enable());
     tokio::select! {
         result = shutdown.changed() => {
             if result.is_err() || *shutdown.borrow() {
                 return Ok(true);
             }
         }
-        () = wake.notified() => {}
+        () = &mut woken => {}
         () = tokio::time::sleep_until(now + delay) => {}
     }
+    #[cfg(test)]
+    wake.idle.send_replace(false);
     Ok(false)
 }
 
@@ -1199,6 +1229,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use helix_db_testkit::gated_wal::GatedWalStore;
     use slatedb::object_store::memory::InMemory;
     use slatedb::{Db, DbTransaction};
 
@@ -1212,7 +1243,6 @@ mod tests {
         NoCursorProgress, OperationCounters, PhysicalGeneration, SecondaryBuildProgress,
         SecondaryBuildStage, ValidatedDynamicIndexDefinition,
     };
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
 
     /// A driver for a task whose claim is lost before any step.
     struct NeverSteps;
@@ -1229,6 +1259,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             _operation: &IndexOperationRecord,
+            _preparation: crate::index_lifecycle::outbox::DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<outbox::IndexOperationStepExecution> {
             unreachable!("a lost claim never steps")
@@ -1518,7 +1549,7 @@ mod tests {
                     tasks.spawn(std::future::pending());
                 }
                 let mut targets = HashSet::new();
-                let wake = Notify::new();
+                let wake = WakeSignal::default();
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
                 let mut delay = Some(deadline);
                 tokio::time::advance(Duration::from_secs(elapsed)).await;
@@ -1596,6 +1627,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             operation: &IndexOperationRecord,
+            _preparation: crate::index_lifecycle::outbox::DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<outbox::IndexOperationStepExecution> {
             let entities = IndexOperationStatus::from_record(operation)
@@ -1755,10 +1787,11 @@ mod tests {
             transaction: &DbTransaction,
             scope: DataScope,
             operation: &IndexOperationRecord,
+            preparation: crate::index_lifecycle::outbox::DriverPreparation<'_>,
             limits: SearchIndexBatchLimits,
         ) -> Result<outbox::IndexOperationStepExecution> {
             self.counting
-                .step(db, transaction, scope, operation, limits)
+                .step(db, transaction, scope, operation, preparation, limits)
                 .await
         }
 
@@ -1780,7 +1813,7 @@ mod tests {
             {
                 return;
             }
-            self.store.uploads.send_replace(WalUploads::Held);
+            self.store.hold();
             let current = outbox::read_operation(self.db.as_ref(), scope, operation.operation_id())
                 .await
                 .unwrap()
@@ -1822,7 +1855,7 @@ mod tests {
     /// than one slice ahead of it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_superseded_slice_still_uploads_its_progressed_steps() {
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = Arc::new(
             Db::builder(
                 "worker-superseded-slice",
@@ -1846,22 +1879,15 @@ mod tests {
             };
             async move { run_task(&db, &operation, driver, watch::channel(false).1).await }
         });
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            store
-                .uploads
-                .subscribe()
-                .wait_for(|uploads| *uploads == WalUploads::Held),
-        )
-        .await
-        .expect("the build reaches the superseding step")
-        .expect("the gate outlives its store");
+        tokio::time::timeout(Duration::from_secs(10), store.wait_held())
+            .await
+            .expect("the build reaches the superseding step");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
             !task.is_finished(),
             "the superseded slice waits for the upload of its progressed steps"
         );
-        store.uploads.send_replace(WalUploads::Open);
+        store.release();
         let superseded = tokio::time::timeout(Duration::from_secs(10), task)
             .await
             .expect("the slice ends once its upload lands")
@@ -2093,6 +2119,7 @@ mod tests {
             _transaction: &DbTransaction,
             _scope: DataScope,
             operation: &IndexOperationRecord,
+            _preparation: crate::index_lifecycle::outbox::DriverPreparation<'_>,
             _limits: SearchIndexBatchLimits,
         ) -> Result<outbox::IndexOperationStepExecution> {
             let operation_id = operation.operation_id();

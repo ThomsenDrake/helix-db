@@ -1,6 +1,6 @@
 //! Runtime index-catalog conversion for executable DDL.
 
-use helix_ast::index::RangeIndexDirection;
+use helix_ast::index::{RangeIndexDirection, TextAnalyzerKind as AstTextAnalyzerKind};
 use helix_planner::{catalog, ir};
 
 use crate::error::{HelixDbError, Result};
@@ -86,12 +86,16 @@ pub(crate) fn dynamic_index_definition_from_create_spec(
             scope,
         )?
         .try_into()?),
-        ir::IndexDdlCreateSpec::NodeText { key, scope } => {
-            Ok(text_definition(config::TextElementType::Node, key, scope)?.try_into()?)
-        }
-        ir::IndexDdlCreateSpec::EdgeText { key, scope } => {
-            Ok(text_definition(config::TextElementType::Edge, key, scope)?.try_into()?)
-        }
+        ir::IndexDdlCreateSpec::NodeText {
+            key,
+            scope,
+            analyzer,
+        } => Ok(text_definition(config::TextElementType::Node, key, scope, *analyzer)?.try_into()?),
+        ir::IndexDdlCreateSpec::EdgeText {
+            key,
+            scope,
+            analyzer,
+        } => Ok(text_definition(config::TextElementType::Edge, key, scope, *analyzer)?.try_into()?),
         ir::IndexDdlCreateSpec::NodeSubstring { label, source } => {
             substring_definition(index_lifecycle::IndexElementKind::Node, label, source)
         }
@@ -444,14 +448,16 @@ fn text_definition(
     element_type: config::TextElementType,
     key: &catalog::ScopedPropertyKey,
     scope: &catalog::SearchIndexScope,
+    analyzer: AstTextAnalyzerKind,
 ) -> Result<config::TextIndexDefinition> {
-    text_definition_from_key(element_type, key, scope)
+    text_definition_from_key(element_type, key, scope, analyzer)
 }
 
 fn text_definition_from_key(
     element_type: config::TextElementType,
     key: &catalog::ScopedPropertyKey,
     scope: &catalog::SearchIndexScope,
+    analyzer: AstTextAnalyzerKind,
 ) -> Result<config::TextIndexDefinition> {
     let definition = match element_type {
         config::TextElementType::Node => {
@@ -460,12 +466,21 @@ fn text_definition_from_key(
         config::TextElementType::Edge => {
             config::TextIndexDefinition::new_edge(key.label.as_ref(), key.property.as_ref())
         }
-    }?;
+    }?
+    .with_analyzer(config_text_analyzer(analyzer));
     match scope {
         catalog::SearchIndexScope::Unscoped => Ok(definition),
         catalog::SearchIndexScope::Tenant { property } => {
             Ok(definition.with_tenant_property(property.as_ref())?)
         }
+    }
+}
+
+fn config_text_analyzer(analyzer: AstTextAnalyzerKind) -> config::TextAnalyzerKind {
+    match analyzer {
+        AstTextAnalyzerKind::Standard => config::TextAnalyzerKind::Standard,
+        AstTextAnalyzerKind::StandardStemEn => config::TextAnalyzerKind::StandardStemEn,
+        AstTextAnalyzerKind::WhitespaceLowercase => config::TextAnalyzerKind::WhitespaceLowercase,
     }
 }
 
@@ -498,11 +513,11 @@ fn vector_definition(
     }
 }
 
-fn db_vector_metric(metric: ir::VectorIndexMetric) -> crate::search::vector::VectorDistanceMetric {
+fn db_vector_metric(metric: ir::VectorIndexMetric) -> crate::vector_model::VectorDistanceMetric {
     match metric {
-        ir::VectorIndexMetric::Cosine => crate::search::vector::VectorDistanceMetric::Cosine,
-        ir::VectorIndexMetric::Euclidean => crate::search::vector::VectorDistanceMetric::Euclidean,
-        ir::VectorIndexMetric::Manhattan => crate::search::vector::VectorDistanceMetric::Manhattan,
+        ir::VectorIndexMetric::Cosine => crate::vector_model::VectorDistanceMetric::Cosine,
+        ir::VectorIndexMetric::Euclidean => crate::vector_model::VectorDistanceMetric::Euclidean,
+        ir::VectorIndexMetric::Manhattan => crate::vector_model::VectorDistanceMetric::Manhattan,
     }
 }
 

@@ -27,15 +27,29 @@ use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
 use crate::search::vector::VectorDistanceMetric;
 use crate::HelixDB;
 
-/// Automatic publication paused, so queues stay observable.
+/// SlateDB's default WAL flush interval, which the tests that lose a WAL tail
+/// keep for the writer that loses it.
+pub(super) const DEFAULT_WAL_FLUSH_MS: NonZeroU64 = NonZeroU64::new(100).unwrap();
+
+/// Automatic publication paused, so queues stay observable. Flushes the WAL
+/// every millisecond, so commits do not each wait out the 100 ms default.
 pub(super) fn queued(tuning: IndexOperationQueueTuning) -> DbConfig {
-    DbConfig::new().with_index_operation_queue_tuning(tuning.with_publication_paused_for_tests())
+    DbConfig::new()
+        .with_wal_flush_interval_ms(NonZeroU64::MIN)
+        .with_index_operation_queue_tuning(tuning.with_publication_paused_for_tests())
 }
 
+/// Opens `name`, a writer's with its vector driver's seam armed, so the tests
+/// can change and read what publication and builds do from the start.
 pub(super) async fn open(name: &str, store: Arc<dyn ObjectStore>, config: DbConfig) -> HelixDB {
-    HelixDB::open_with_object_store_and_config(name, store, config)
+    let db = HelixDB::open_with_object_store_and_config(name, store, config)
         .await
-        .expect("queued database opens")
+        .expect("queued database opens");
+    let Some(publisher) = db.index_queue_publisher() else {
+        return db;
+    };
+    publisher.planning_cache().seam().arm();
+    db
 }
 
 pub(super) async fn install_vector_and_text(db: &HelixDB) {
@@ -90,7 +104,11 @@ pub(crate) async fn target(db: &HelixDB, family: QueueFamily) -> QueueTarget {
     panic!("index family {family:?} is installed");
 }
 
+/// Every stored key. Waits for the migrations a writer runs in the background
+/// after it opens, whose progress rows would otherwise show as keys the
+/// operation under test wrote.
 pub(super) async fn all_keys(db: &HelixDB) -> std::collections::BTreeSet<bytes::Bytes> {
+    db.wait_for_background_migrations().await;
     let storage = db.inner_db();
     let mut rows = storage.scan::<std::ops::RangeFull>(..).await.unwrap();
     let mut keys = std::collections::BTreeSet::new();
@@ -207,7 +225,7 @@ pub(super) fn publisher_with_presearch(
         Arc::clone(&db.inner.index_queue_store),
         Arc::clone(&db.inner.index_scope_gates),
         super::publication::VectorPublicationResources {
-            cache_registry: Arc::clone(&db.inner.caches.vector_memory.registry),
+            cache_registry: Arc::clone(db.inner.caches.vector_memory.registry()),
             simhasher_registry: Arc::clone(db.simhasher_registry()),
             batch_reads: db.batch_reads(),
             planning_cache: Arc::clone(
@@ -335,8 +353,6 @@ async fn graph_rows_and_complete_operations_commit_together_without_physical_row
     )
     .await;
     install_vector_and_text(&db).await;
-    // Only the write below may add keys, not open-time migration progress.
-    db.wait_for_background_migrations().await;
 
     let before = all_keys(&db).await;
     let id = add_doc(&db, vec![1.0, 2.0], "hello queued world")

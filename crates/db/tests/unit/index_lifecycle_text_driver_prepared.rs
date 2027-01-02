@@ -85,13 +85,18 @@ fn record() -> IndexRecordV2 {
 }
 
 /// Opens a raw database with Helix's merge operator, which the label
-/// bitmaps that builds read their rows through need.
+/// bitmaps that builds read their rows through need. It flushes every
+/// millisecond, so commits do not each wait out SlateDB's 100 ms default.
 async fn open_graph_db(
     path: &str,
     store: Arc<InMemory>,
 ) -> std::result::Result<Db, slatedb::Error> {
     Db::builder(path, store)
         .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
+        .with_settings(slatedb::Settings {
+            flush_interval: Some(std::time::Duration::from_millis(1)),
+            ..slatedb::Settings::default()
+        })
         .build()
         .await
 }
@@ -3126,20 +3131,25 @@ async fn source_scan_reads_only_its_label() {
         .await
         .unwrap();
         let member = |id: u64| members > 0 && id % 300 == 7;
-        for id in 0..3_000_u64 {
-            let label = if member(id) { "Document" } else { "Other" };
-            crate::index_lifecycle::label_source::testing::put_source_row(
-                &db,
-                scope,
-                IndexElementKind::Node,
-                id,
-                &[
-                    property::Property::string("$label", label),
-                    property::Property::string("body", "searchable text"),
-                ],
-            )
-            .await;
-        }
+        let rows: Vec<(u64, [property::Property; 2])> = (0..3_000_u64)
+            .map(|id| {
+                let label = if member(id) { "Document" } else { "Other" };
+                (
+                    id,
+                    [
+                        property::Property::string("$label", label),
+                        property::Property::string("body", "searchable text"),
+                    ],
+                )
+            })
+            .collect();
+        crate::index_lifecycle::label_source::testing::put_source_rows(
+            &db,
+            scope,
+            IndexElementKind::Node,
+            rows.iter().map(|(id, row)| (*id, row.as_slice())),
+        )
+        .await;
         let operation = operation();
         let transaction = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
         let source = db.begin(IsolationLevel::Snapshot).unwrap();

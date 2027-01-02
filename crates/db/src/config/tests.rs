@@ -7,16 +7,17 @@ use super::{
     MigrationBatchRows, MigrationIdleIntervalMillis, MigrationTuning, MigrationWorkerMode,
     NonEmptyPathBuf, ObjectStoreWarmLevel, RangeIndexDirection, RuntimeIndexCatalog,
     SecondaryIndexDefinition, SecondaryIndexElementType, SecondaryIndexKind,
-    SecondaryIndexLifecycleBatchRows, SimHasherCacheSettings, SlateHybridCacheConfig,
-    SlateMemoryCacheConfig, SlateObjectStoreCacheSettings, SlateWarmConfig, SstCompression,
-    TextAnalyzerKind, TextElementType, TextIndexDefinition, VectorElementType,
-    VectorIndexDefinition, VectorMemoryBudget, VectorMemoryHydrationMode, VectorMemorySettings,
+    SimHasherCacheSettings, SlateHybridCacheConfig, SlateMemoryCacheConfig,
+    SlateObjectStoreCacheSettings, SlateWarmConfig, SstCompression, TextAnalyzerKind,
+    TextElementType, TextIndexDefinition, VectorElementType, VectorIndexDefinition,
+    VectorMemoryBudget, VectorMemoryHydrationMode, VectorMemorySettings,
 };
+use crate::encoding::v2::values::indexes::vector::simhash::SIMHASH_BITS;
 use crate::index_lifecycle::{
     IndexElementKind, IndexIdentityFamily, ValidatedDynamicIndexDefinition,
     ValidatedSecondaryIndexDefinition,
 };
-use crate::search::vector::{VectorDistanceMetric, SIMHASH_BITS};
+use crate::vector_model::VectorDistanceMetric;
 use helix_planner::{catalog, ir};
 
 fn v2_secondary(definition: SecondaryIndexDefinition) -> ValidatedDynamicIndexDefinition {
@@ -1039,6 +1040,7 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
     let node_text_spec = ir::IndexDdlCreateSpec::NodeText {
         key: node_text_key.clone(),
         scope: tenant_scope,
+        analyzer: helix_ast::index::TextAnalyzerKind::StandardStemEn,
     };
     let ValidatedDynamicIndexDefinition::Text(validated_node_text) =
         super::runtime_catalog::dynamic_index_definition_from_create_spec(&node_text_spec)
@@ -1047,6 +1049,10 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
         panic!("node text spec must produce the text ADT variant");
     };
     assert_eq!(validated_node_text.element_kind(), IndexElementKind::Node);
+    assert_eq!(
+        validated_node_text.analyzer(),
+        TextAnalyzerKind::StandardStemEn
+    );
     assert_eq!(
         validated_node_text
             .tenant_property()
@@ -1059,6 +1065,7 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
         &ir::IndexDdlCreateSpec::EdgeText {
             key: edge_text_key.clone(),
             scope: catalog::SearchIndexScope::Unscoped,
+            analyzer: helix_ast::index::TextAnalyzerKind::WhitespaceLowercase,
         },
     )
     .expect("edge text converts");
@@ -1067,6 +1074,7 @@ fn runtime_catalog_converts_planner_create_and_drop_specs() {
         ValidatedDynamicIndexDefinition::Text(ref definition)
             if definition.element_kind() == IndexElementKind::Edge
                 && definition.tenant_property().is_none()
+                && definition.analyzer() == TextAnalyzerKind::WhitespaceLowercase
     ));
 
     let ValidatedDynamicIndexDefinition::Text(edge_text) = edge_text else {
@@ -1568,9 +1576,166 @@ fn vector_index_definition_rejects_invalid_params() {
     assert!(definition.with_adaptive_failure_prob(f32::NAN).is_err());
 }
 
+/// The message of every vector setting the builders refuse, as a client
+/// reads it.
 #[test]
-fn secondary_index_lifecycle_batch_rows_reject_zero() {
-    assert_eq!(SecondaryIndexLifecycleBatchRows::new(0), None);
+fn vector_index_definition_rejections_have_pinned_messages() {
+    let definition = || {
+        VectorIndexDefinition::new_node("Doc", "embedding", 3, VectorDistanceMetric::Cosine)
+            .unwrap()
+    };
+    for (rejected, message) in [
+        (
+            VectorIndexDefinition::new_node("Doc", "embedding", 0, VectorDistanceMetric::Cosine),
+            "vector index dimension must be positive",
+        ),
+        (definition().with_m(0), "connections must be non-zero"),
+        (
+            definition().with_m(33),
+            "layer-0 connections must be at least 33, got 32",
+        ),
+        (
+            definition()
+                .with_m0(1000)
+                .and_then(|definition| definition.with_m(201)),
+            "construction beam width must be at least 201, got 200",
+        ),
+        (
+            definition().with_m0(0),
+            "layer-0 connections must be non-zero",
+        ),
+        (
+            definition().with_m0(15),
+            "layer-0 connections must be at least 16, got 15",
+        ),
+        (
+            definition().with_ef_construction(0),
+            "construction beam width must be non-zero",
+        ),
+        (
+            definition().with_ef_construction(15),
+            "construction beam width must be at least 16, got 15",
+        ),
+        (
+            definition().with_ml(f32::NAN),
+            "layer multiplier must be finite",
+        ),
+        (
+            definition().with_ml(f32::INFINITY),
+            "layer multiplier must be finite",
+        ),
+        (
+            definition().with_ml(0.0),
+            "layer multiplier must be positive",
+        ),
+        (
+            definition().with_ml(-0.25),
+            "layer multiplier must be positive",
+        ),
+        (
+            definition().with_simhash_threshold(SIMHASH_BITS + 1),
+            "collision threshold must be at most 64, got 65",
+        ),
+        (
+            definition().with_sampling_ratio(f32::NAN),
+            "unit interval must be finite",
+        ),
+        (
+            definition().with_sampling_ratio(-0.5),
+            "unit interval must be between zero and one inclusive",
+        ),
+        (
+            definition().with_sampling_ratio(1.5),
+            "unit interval must be between zero and one inclusive",
+        ),
+        (
+            definition().with_adaptive_failure_prob(f32::NAN),
+            "failure probability must be finite",
+        ),
+        (
+            definition().with_adaptive_failure_prob(0.0),
+            "failure probability must be greater than zero and less than one",
+        ),
+        (
+            definition().with_adaptive_failure_prob(1.0),
+            "failure probability must be greater than zero and less than one",
+        ),
+    ] {
+        let error = rejected.unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert_eq!(
+            crate::error::HelixDbError::from(error).to_string(),
+            format!("Configuration error: {message}")
+        );
+    }
+}
+
+/// `with_m0` and `with_ef_construction` check against the `m` set so far, and
+/// `with_m` checks the other two as they stand and resets `ml`, so the result
+/// depends on the order of the calls.
+#[test]
+fn vector_index_builders_depend_on_call_order() {
+    let definition = || {
+        VectorIndexDefinition::new_node("Doc", "embedding", 3, VectorDistanceMetric::Cosine)
+            .unwrap()
+    };
+    assert_eq!(
+        (
+            definition().m(),
+            definition().m0(),
+            definition().ef_construction()
+        ),
+        (16, 32, 200)
+    );
+
+    // Raising `m` past the default `m0` needs `m0` raised first.
+    assert!(definition().with_m(64).is_err());
+    let raised = definition().with_m0(128).unwrap().with_m(64).unwrap();
+    assert_eq!((raised.m(), raised.m0()), (64, 128));
+    assert!(definition()
+        .with_m(64)
+        .and_then(|definition| definition.with_m0(128))
+        .is_err());
+
+    // Lowering `m0` or the beam below 16 needs `m` lowered first.
+    assert!(definition().with_m0(8).is_err());
+    assert!(definition().with_ef_construction(12).is_err());
+    let lowered = definition()
+        .with_m(4)
+        .unwrap()
+        .with_m0(8)
+        .unwrap()
+        .with_ef_construction(12)
+        .unwrap();
+    assert_eq!(
+        (lowered.m(), lowered.m0(), lowered.ef_construction()),
+        (4, 8, 12)
+    );
+
+    // `with_m` leaves `m0` and the beam as they were, and replaces `ml`.
+    let lower_m = definition().with_m(8).unwrap();
+    assert_eq!((lower_m.m0(), lower_m.ef_construction()), (32, 200));
+    let default_ml = |m: f32| (1.0 / m.ln()).to_bits();
+    assert_eq!(definition().ml().to_bits(), default_ml(16.0));
+    assert_eq!(lower_m.ml().to_bits(), default_ml(8.0));
+    assert_eq!(
+        definition().with_m(1).unwrap().ml().to_bits(),
+        default_ml(2.0)
+    );
+    assert_eq!(
+        definition()
+            .with_ml(0.25)
+            .unwrap()
+            .with_m(8)
+            .unwrap()
+            .ml()
+            .to_bits(),
+        default_ml(8.0)
+    );
+    assert_eq!(
+        definition().with_m(8).unwrap().with_ml(0.25).unwrap().ml(),
+        0.25
+    );
 }
 
 #[test]

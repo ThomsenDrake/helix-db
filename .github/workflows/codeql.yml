@@ -1,0 +1,48 @@
+name: CodeQL
+
+# Advanced setup in place of code scanning's default setup, which cannot
+# filter by event and ran a 22-29 min Rust analysis on every PR. Rust runs on
+# pushes to main and weekly, so its new alerts appear after merge; the other
+# languages take about a minute each and also run on every PR. Default setup
+# must be disabled for this workflow to upload results.
+on:
+  push:
+    branches: [main]
+  # Like default setup: only PRs into main, not stacked PRs.
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "37 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(github.event_name == 'pull_request' && '["actions", "go", "javascript-typescript", "python"]' || '["actions", "go", "javascript-typescript", "python", "rust"]') }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.language == 'go' && 'autobuild' || 'none' }}
+      - uses: github/codeql-action/analyze@v4
+        with:
+          # The category default setup used, so existing alerts carry over.
+          category: /language:${{ matrix.language }}

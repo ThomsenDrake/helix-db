@@ -1,6 +1,6 @@
 //! Search read-limit composition contracts.
 
-use helix_planner::{ir, properties};
+use helix_planner::{catalog, error, ir, properties};
 
 use super::*;
 
@@ -29,10 +29,15 @@ impl<'db> ExecutionContext<'db> {
     /// `access_limit` first, then applies `DEFAULT_MAX_SEARCH_RESULT_COUNT`.
     pub(in crate::execution::interpreter::access::search) async fn effective_search_limit(
         &self,
+        kind: catalog::SearchIndexKind,
         limit: SearchReadLimit<'_>,
     ) -> Result<usize> {
         Ok(limited_search_k(
-            self.search_limit(limit.search_limit).await?,
+            self.search_limit(limit.search_limit, |error| {
+                error::PlannerError::search_result_count(kind, error)
+            })
+            .await?
+            .get(),
             limit.access_limit,
         ))
     }
@@ -58,7 +63,11 @@ impl<'db> ExecutionContext<'db> {
         limit: SearchReadLimit<'_>,
     ) -> Result<usize> {
         Ok(access_limited_k(
-            self.search_limit(limit.search_limit).await?,
+            self.search_limit(limit.search_limit, |error| {
+                error::PlannerError::search_result_count(catalog::SearchIndexKind::Vector, error)
+            })
+            .await?
+            .get(),
             limit.access_limit,
         ))
     }
@@ -93,12 +102,13 @@ impl<'db> ExecutionContext<'db> {
 /// text-manifest search with no upper bound: `ResultCount::try_new` only
 /// rejects zero, and `effective_search_limit` only tightens `k` when the
 /// index definition happens to configure an `access_limit`. For vector
-/// search this drives the HNSW beam width (`ef = k.max(100)`) directly,
-/// letting an unauthenticated caller force a full frontier expansion over
-/// the entire index with a single large `k`. Mirrors the value the
-/// restricted vector-search path already enforces unconditionally via
-/// `MAX_RESTRICTED_RESULT_COUNT` in `crate::search::vector::hnsw::restricted`.
-const DEFAULT_MAX_SEARCH_RESULT_COUNT: usize = 800;
+/// search this drives the HNSW beam width directly (one and a quarter `k`, see
+/// `SearchParams::new`, so 1,000 at this ceiling), letting an unauthenticated
+/// caller force a full frontier expansion over the entire index with a single
+/// large `k`. It is the planner's shared [`ir::MAX_SEARCH_RESULT_COUNT`], which
+/// the restricted vector-search path (`MAX_RESTRICTED_RESULT_COUNT`) and hybrid
+/// search arms also enforce.
+const DEFAULT_MAX_SEARCH_RESULT_COUNT: usize = ir::MAX_SEARCH_RESULT_COUNT;
 
 /// Most physical results superseded by committed but unpublished work that
 /// one overlaid search may skip.
