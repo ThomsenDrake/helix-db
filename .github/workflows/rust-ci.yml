@@ -214,7 +214,8 @@ jobs:
           --test production_contracts --test production_cypher_contracts
           --test production_index_delete_regressions
           --test production_row_mode_contract --test production_vector_planner
-          --test public_encoding_compatibility --test stored_writer_epoch
+          --test public_encoding_compatibility
+          --test stable_key_indexed_lookups --test stored_writer_epoch
           --test unique_edge_index_enforcement --test unique_edge_index_reads
           --test unique_index_enforcement --test writer_fence_contract
 
