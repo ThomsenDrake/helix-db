@@ -15,7 +15,7 @@ use db::execution::interpreter::{
     ElementRef, ExecutionResult, ExecutionScalar, ExecutionValue, ReturnedValue,
 };
 use db::search::vector::distance::{Cosine, Distance, Euclidean, Manhattan};
-use db::search::vector::unaligned_vector::SimHashError;
+use db::search::vector::simhash::SimHashError;
 use db::search::vector::{Item, SimHasher, VectorDistanceMetric};
 use db::{HelixDB, HelixDbSource, ProcessLocalDatabaseToken};
 use helix_ast::batch::{self, BatchEntry, NamedQuery, ReadBatch};
@@ -31,12 +31,32 @@ use slatedb::object_store::memory::InMemory;
 
 #[path = "production_contracts/arithmetic.rs"]
 mod arithmetic;
+#[path = "production_contracts/counts_after_root_steps.rs"]
+mod counts_after_root_steps;
+#[path = "production_contracts/empty_sources.rs"]
+mod empty_sources;
+#[path = "production_contracts/filter_hoisting.rs"]
+mod filter_hoisting;
 #[path = "production_contracts/grep.rs"]
 mod grep;
+#[path = "production_contracts/hybrid_search.rs"]
+mod hybrid_search;
+#[path = "production_contracts/id_tie_pages.rs"]
+mod id_tie_pages;
 #[path = "production_contracts/matches.rs"]
 mod matches;
+#[path = "production_contracts/order_through_dedup.rs"]
+mod order_through_dedup;
 #[path = "production_contracts/pull_paths.rs"]
 mod pull_paths;
+#[path = "production_contracts/repeat_frontier.rs"]
+mod repeat_frontier;
+#[path = "production_contracts/unbound_parameter_counts.rs"]
+mod unbound_parameter_counts;
+#[path = "production_contracts/unfiltered_order_by_range.rs"]
+mod unfiltered_order_by_range;
+#[path = "production_contracts/unread_variables.rs"]
+mod unread_variables;
 
 fn run_high_stack_contract<F, Fut>(name: &'static str, contract: F)
 where
@@ -4038,9 +4058,14 @@ async fn public_query_boundary_covers_dynamic_text_search_inputs() {
         ))
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("must evaluate to an i64"),
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::InvalidSearchResultCountExpression,
         "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "planner error: text search result count must be positive integer"
     );
     let error = db
         .query(bound_search(
@@ -4049,9 +4074,14 @@ async fn public_query_boundary_covers_dynamic_text_search_inputs() {
         ))
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("non-positive value 0"),
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::InvalidSearchResultCount,
         "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "planner error: text search result count must be positive, got 0"
     );
     let error = db
         .query(
@@ -6830,6 +6860,7 @@ async fn ordered_multi_range_intersections_match_explicit_sort_prefixes() {
                 | exec::ExecOp::Expand { .. }
                 | exec::ExecOp::VectorSearch { .. }
                 | exec::ExecOp::TextSearch { .. }
+                | exec::ExecOp::HybridSearch { .. }
                 | exec::ExecOp::Filter { .. }
                 | exec::ExecOp::IndexMembership { .. }
                 | exec::ExecOp::Grep { .. }
@@ -10749,9 +10780,14 @@ async fn public_query_boundary_rejects_invalid_dynamic_vector_search_inputs() {
         )
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("must evaluate to an i64"),
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::InvalidSearchResultCountExpression,
         "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "planner error: vector search result count must be positive integer"
     );
     let error = db
         .query(
@@ -10763,9 +10799,14 @@ async fn public_query_boundary_rejects_invalid_dynamic_vector_search_inputs() {
         )
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("non-positive value 0"),
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::InvalidSearchResultCount,
         "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "planner error: vector search result count must be positive, got 0"
     );
     db.close().await.unwrap();
 }
@@ -10780,21 +10821,18 @@ fn public_float_distance_kernels_cover_long_vectors_and_invalid_zero_cosine() {
     let cosine_left = Item::<Cosine>::new(left_values.clone());
     let cosine_right = Item::<Cosine>::new(right_values.clone());
     let cosine_zero = Item::<Cosine>::new(vec![0.0; 33]);
-    assert_eq!(Cosine::name(), "cosine");
     assert!(Cosine::distance(&cosine_left, &cosine_right).is_finite());
     assert!(Cosine::distance(&cosine_left, &cosine_zero).is_nan());
     assert!(format!("{:?}", cosine_left.header).contains("norm"));
 
     let euclidean_left = Item::<Euclidean>::new(left_values.clone());
     let euclidean_right = Item::<Euclidean>::new(right_values.clone());
-    assert_eq!(Euclidean::name(), "euclidean");
     assert_eq!(Euclidean::distance(&euclidean_left, &euclidean_right), 33.0);
     assert!(Euclidean::norm(&euclidean_left).is_finite());
     assert!(format!("{:?}", euclidean_left.header).contains("bias"));
 
     let manhattan_left = Item::<Manhattan>::new(left_values);
     let manhattan_right = Item::<Manhattan>::new(right_values);
-    assert_eq!(Manhattan::name(), "manhattan");
     assert_eq!(Manhattan::distance(&manhattan_left, &manhattan_right), 33.0);
     assert!(Manhattan::norm(&manhattan_left).is_finite());
     assert!(format!("{:?}", manhattan_left.header).contains("bias"));

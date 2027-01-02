@@ -15,8 +15,8 @@ pub use self::search::SearchTenantValueExpected;
 use crate::catalog::{ElementKind, SearchIndexKind};
 use crate::exec;
 use crate::ir::{
-    ExprPlanError, NameField, NonEmptyString, PredicateSetOp, SearchLimitExpected,
-    SearchQueryInputExpected, StreamBoundExpected,
+    ExprPlanError, HybridSearchPlanError, NameField, NonEmptyString, PredicateSetOp,
+    SearchLimitExpected, SearchLimitPlanError, SearchQueryInputExpected, StreamBoundExpected,
 };
 use crate::memo;
 use crate::optimizer;
@@ -76,13 +76,15 @@ pub enum PlannerError {
         /// Debug rendering of the non-literal expression.
         expression: String,
     },
-    /// An equality parameter was not bound when its algorithm had to be selected.
+    /// Reserved. An equality parameter without a value plans as a lookup that
+    /// reads it at run time.
     #[error("missing planning equality parameter `{param}`")]
     MissingPlanningEqualityParameter {
         /// Missing parameter name.
         param: NonEmptyString,
     },
-    /// A bound equality value cannot be represented by a secondary-index literal.
+    /// Reserved. A bound equality value no secondary-index literal represents
+    /// is matched on each row, or read at run time, instead.
     #[error("unsupported planning equality parameter `{param}`")]
     UnsupportedPlanningEqualityParameter {
         /// Unsupported parameter name.
@@ -116,20 +118,22 @@ pub enum PlannerError {
         /// Expected tenant value shape.
         expected: SearchTenantValueExpected,
     },
-    /// Search query requested an invalid result count.
+    /// A search result count is zero: a literal at planning, or a parameter
+    /// when the interpreter reads it.
     #[error("{kind} search result count must be positive, got {actual}")]
     InvalidSearchResultCount {
         /// Search kind.
         kind: SearchIndexKind,
-        /// Actual literal count.
+        /// Actual count.
         actual: usize,
     },
-    /// Search query requested a statically invalid result-count expression.
+    /// A search result count is negative or not an integer: a constant at
+    /// planning, or a parameter when the interpreter reads it.
     #[error("{kind} search result count must be {expected}")]
     InvalidSearchResultCountExpression {
         /// Search kind.
         kind: SearchIndexKind,
-        /// Expected result-count expression shape.
+        /// Expected result-count shape.
         expected: SearchLimitExpected,
     },
     /// Search query supplied a literal payload that does not match the search kind.
@@ -140,6 +144,11 @@ pub enum PlannerError {
         /// Expected literal payload kind.
         expected: SearchQueryInputExpected,
     },
+    /// A hybrid search step is invalid as a whole: an arm count above the
+    /// search ceiling, a limit its arms cannot fill, or arms with different
+    /// tenant plans.
+    #[error("{0}")]
+    InvalidHybridSearch(HybridSearchPlanError),
     /// A grep pattern is not a string, is malformed, or can match the empty
     /// string.
     #[error("invalid grep pattern: {message}")]
@@ -306,6 +315,53 @@ pub enum PlannerError {
 }
 
 impl PlannerError {
+    /// An invalid result count of one `kind` search, or of a hybrid search's
+    /// `kind` arm.
+    ///
+    /// ```
+    /// use helix_planner::{catalog::SearchIndexKind, error::PlannerError, ir::SearchLimitPlan};
+    ///
+    /// let error = SearchLimitPlan::count(Some(0)).unwrap_err();
+    /// assert_eq!(
+    ///     PlannerError::search_result_count(SearchIndexKind::Vector, error).to_string(),
+    ///     "vector search result count must be positive, got 0"
+    /// );
+    /// ```
+    pub fn search_result_count(kind: SearchIndexKind, error: SearchLimitPlanError) -> Self {
+        match error {
+            SearchLimitPlanError::NonPositiveCount { actual } => {
+                Self::InvalidSearchResultCount { kind, actual }
+            }
+            SearchLimitPlanError::UnexpectedValue { expected } => {
+                Self::InvalidSearchResultCountExpression { kind, expected }
+            }
+            SearchLimitPlanError::Expression(error) => error.into(),
+        }
+    }
+
+    /// An invalid fused `limit` of a hybrid search.
+    ///
+    /// ```
+    /// use helix_planner::{error::PlannerError, ir::SearchLimitPlan};
+    ///
+    /// let error = SearchLimitPlan::count(None).unwrap_err();
+    /// assert_eq!(
+    ///     PlannerError::hybrid_search_limit(error).to_string(),
+    ///     "hybrid search limit must be positive integer"
+    /// );
+    /// ```
+    pub fn hybrid_search_limit(error: SearchLimitPlanError) -> Self {
+        match error {
+            SearchLimitPlanError::NonPositiveCount { .. } => {
+                Self::InvalidHybridSearch(HybridSearchPlanError::NonPositiveLimit)
+            }
+            SearchLimitPlanError::UnexpectedValue { expected } => {
+                Self::InvalidHybridSearch(HybridSearchPlanError::LimitExpression { expected })
+            }
+            SearchLimitPlanError::Expression(error) => error.into(),
+        }
+    }
+
     /// Stable machine-readable code for this public planning failure.
     pub const fn error_code(&self) -> error_code::QueryErrorCode {
         match self {
@@ -342,6 +398,19 @@ impl PlannerError {
                 error_code::QueryErrorCode::InvalidSearchResultCountExpression
             }
             Self::InvalidSearchInput { .. } => error_code::QueryErrorCode::InvalidSearchInput,
+            Self::InvalidHybridSearch(error) => match error {
+                HybridSearchPlanError::ArmCountExceeded { .. }
+                | HybridSearchPlanError::LimitExceedsArms { .. }
+                | HybridSearchPlanError::NonPositiveLimit => {
+                    error_code::QueryErrorCode::InvalidSearchResultCount
+                }
+                HybridSearchPlanError::LimitExpression { .. } => {
+                    error_code::QueryErrorCode::InvalidSearchResultCountExpression
+                }
+                HybridSearchPlanError::TenantMismatch { .. } => {
+                    error_code::QueryErrorCode::InvalidSearchTenant
+                }
+            },
             Self::InvalidGrepPattern { .. } => error_code::QueryErrorCode::InvalidGrepPattern,
             Self::InvalidBatchConditionMinSize { .. } => {
                 error_code::QueryErrorCode::InvalidBatchConditionMinSize
@@ -533,6 +602,37 @@ mod tests {
                     expected: SearchQueryInputExpected::NonEmptyString,
                 },
                 Code::InvalidSearchInput,
+            ),
+            (
+                PlannerError::InvalidHybridSearch(HybridSearchPlanError::ArmCountExceeded {
+                    kind: SearchIndexKind::Vector,
+                    actual: 801,
+                }),
+                Code::InvalidSearchResultCount,
+            ),
+            (
+                PlannerError::InvalidHybridSearch(HybridSearchPlanError::LimitExceedsArms {
+                    limit: 11,
+                    arms: 10,
+                }),
+                Code::InvalidSearchResultCount,
+            ),
+            (
+                PlannerError::InvalidHybridSearch(HybridSearchPlanError::NonPositiveLimit),
+                Code::InvalidSearchResultCount,
+            ),
+            (
+                PlannerError::InvalidHybridSearch(HybridSearchPlanError::LimitExpression {
+                    expected: SearchLimitExpected::PositiveInteger,
+                }),
+                Code::InvalidSearchResultCountExpression,
+            ),
+            (
+                PlannerError::InvalidHybridSearch(HybridSearchPlanError::TenantMismatch {
+                    vector: crate::ir::HybridTenantScope::Unscoped,
+                    text: crate::ir::HybridTenantScope::Scoped { property: name() },
+                }),
+                Code::InvalidSearchTenant,
             ),
             (
                 PlannerError::InvalidGrepPattern {

@@ -92,10 +92,12 @@ class CargoTargetReferenceTests(unittest.TestCase):
         self.assertEqual(actual - documented, {("current", "test", "crates/db/tests/current.rs")})
         self.assertEqual(documented - actual, {("stale", "test", "crates/db/tests/stale.rs")})
 
-    def test_feature_gated_tests_must_run_by_name(self):
+    def test_db_and_feature_gated_tests_must_run_by_name(self):
         catalog = MODULE.Catalog()
         catalog.required_features.update({
-            ("db", "test", "default_contracts"): (),
+            ("db", "test", "named_default"): (),
+            ("db", "test", "unnamed_default"): (),
+            ("server", "test", "default_contracts"): (),
             ("db", "test", "listed_contracts"): ("bench-internals",),
             ("db", "test", "unlisted_contracts"): ("index-lifecycle-testing",),
             ("db", "test", "filtered_contracts"): ("index-lifecycle-testing",),
@@ -105,19 +107,25 @@ class CargoTargetReferenceTests(unittest.TestCase):
             root = Path(directory)
             workflows = root / ".github" / "workflows"
             workflows.mkdir(parents=True)
-            (workflows / "ci.yml").write_text(
+            (workflows / "rust-ci.yml").write_text(
                 "steps:\n  - run: >-\n      cargo test -p db\n"
                 "      --features bench-internals --test listed_contracts\n"
+                "  - run: cargo nextest run -p db --examples --test named_default\n"
                 "  - run: cargo test -p db --test filtered_contracts one_test -- --exact\n"
                 "  - run: cargo clippy -p db --test unlisted_contracts\n"
             )
+            (workflows / "nightly.yml").write_text(
+                "steps:\n  - run: cargo test --release -p db --test unnamed_default\n"
+            )
             self.assertEqual(
-                MODULE.validate_feature_gated_tests_run(root, catalog),
+                MODULE.validate_named_tests_run(root, catalog),
                 [
-                    "db test target 'filtered_contracts' requires "
-                    "index-lifecycle-testing but no workflow runs the whole target with --test",
-                    "db test target 'unlisted_contracts' requires "
-                    "index-lifecycle-testing but no workflow runs the whole target with --test",
+                    "rust-ci.yml does not run the whole db test target 'filtered_contracts' "
+                    "with --test (required features: index-lifecycle-testing)",
+                    "rust-ci.yml does not run the whole db test target 'unlisted_contracts' "
+                    "with --test (required features: index-lifecycle-testing)",
+                    "rust-ci.yml does not run the whole db test target 'unnamed_default' "
+                    "with --test (required features: none)",
                 ],
             )
 
@@ -287,6 +295,31 @@ class CargoTargetReferenceTests(unittest.TestCase):
             MODULE.yaml_run_commands(text),
             ["cargo test -p db --test valid_contracts"],
         )
+
+    def test_fuzz_matrices_name_existing_workspaces_and_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fuzz").mkdir()
+            (root / "fuzz" / "Cargo.toml").write_text("")
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            # Run legs execute prebuilt binaries, so no `cargo fuzz run` text.
+            (workflows / "nightly.yml").write_text(
+                "matrix:\n"
+                "  fuzz_dir: [fuzz]\n"
+                "  include:\n"
+                "    - fuzz_dir: fuzz\n"
+                "      target: valid_binary\n"
+                "    - fuzz_dir: missing\n"
+                "      target: removed_binary\n"
+            )
+            self.assertEqual(
+                MODULE.validate_fuzz_matrices(root, self.catalog),
+                [
+                    ".github/workflows/nightly.yml: fuzz workspace 'missing' has no Cargo.toml",
+                    ".github/workflows/nightly.yml: unknown Cargo fuzz target 'removed_binary'",
+                ],
+            )
 
     def test_codec_boundary_rules_accept_typed_v2_and_reject_obsolete_dispatch(self):
         self.assertEqual(

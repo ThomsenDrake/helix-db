@@ -327,7 +327,9 @@ fn unservable_leaf(plan: &NodeAccessPlan) -> Option<NodeIndexMembershipError> {
         {
             Some(NodeIndexMembershipError::AuthoritativeNull)
         }
-        NodeAccessPlan::RangeIndex { .. } => Some(NodeIndexMembershipError::RangeScan),
+        NodeAccessPlan::RangeIndex { .. } | NodeAccessPlan::OrderedRange { .. } => {
+            Some(NodeIndexMembershipError::RangeScan)
+        }
         NodeAccessPlan::Union(children) | NodeAccessPlan::Intersect(children) => children
             .iter()
             .find_map(|child| unservable_leaf(child.as_ref())),
@@ -340,6 +342,7 @@ fn unservable_leaf(plan: &NodeAccessPlan) -> Option<NodeIndexMembershipError> {
         | NodeAccessPlan::EqualityIndex { .. }
         | NodeAccessPlan::VectorSearch { .. }
         | NodeAccessPlan::TextSearch { .. }
+        | NodeAccessPlan::HybridSearch { .. }
         | NodeAccessPlan::ScanThenFilter { .. }
         | NodeAccessPlan::SubstringFilter(_)
         | NodeAccessPlan::BranchResidualUnion(_) => None,

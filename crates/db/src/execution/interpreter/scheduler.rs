@@ -293,6 +293,7 @@ impl<'db> ExecutionContext<'db> {
             substring_timings: Arc::clone(&self.substring_timings),
             // Parallel contexts share the parent's immutable reader snapshot.
             pending_sets: Arc::clone(&self.pending_sets),
+            streaming_repeat: Arc::clone(&self.streaming_repeat),
             statement_time: self.statement_time,
             #[cfg(test)]
             projection_reads: std::sync::Arc::clone(&self.projection_reads),
@@ -437,6 +438,7 @@ fn is_parallel_isolated_step(step: &exec::ExecStep) -> bool {
                 | exec::ExecOp::Expand { .. }
                 | exec::ExecOp::VectorSearch { .. }
                 | exec::ExecOp::TextSearch { .. }
+                | exec::ExecOp::HybridSearch { .. }
                 | exec::ExecOp::Filter { .. }
                 | exec::ExecOp::Limit { .. }
                 | exec::ExecOp::Skip { .. }
@@ -824,6 +826,7 @@ mod tests {
                     stop: ir::RepeatStopPlan::MaxDepthOnly,
                     emit: ir::RepeatEmitPlan::None,
                     max_depth: std::num::NonZeroUsize::new(2).unwrap(),
+                    frontier: exec::ExecRepeatFrontier::Walks,
                 },
             },
             exec::ExecOp::ForEach {

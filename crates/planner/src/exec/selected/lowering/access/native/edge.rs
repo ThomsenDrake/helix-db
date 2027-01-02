@@ -66,8 +66,10 @@ impl ExecutableDagBuilder<'_> {
             | ir::EdgeAccessPlan::LabelScan { .. }
             | ir::EdgeAccessPlan::EqualityIndex { .. }
             | ir::EdgeAccessPlan::RangeIndex { .. }
+            | ir::EdgeAccessPlan::OrderedRange { .. }
             | ir::EdgeAccessPlan::VectorSearch { .. }
-            | ir::EdgeAccessPlan::TextSearch { .. } => {
+            | ir::EdgeAccessPlan::TextSearch { .. }
+            | ir::EdgeAccessPlan::HybridSearch { .. } => {
                 let exec_access = read_limit.apply_to(exec::ExecAccessPlan::Edge(
                     exec::edge_exec_access(exec::SimpleEdgeAccessLeaf::try_from(plan)?),
                 ));

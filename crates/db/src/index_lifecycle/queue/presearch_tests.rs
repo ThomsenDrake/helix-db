@@ -8,9 +8,7 @@
 //! Planning budgets small enough to evict between entities make the planner
 //! reload rows its attempt changed, which it must never take from the graph.
 
-use std::cell::Cell;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use slatedb::object_store::memory::InMemory;
@@ -25,9 +23,7 @@ use crate::config::{
 };
 use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
 use crate::index_lifecycle::ValidatedDynamicIndexDefinition;
-use crate::search::vector::{
-    VectorDistanceMetric, AWAIT_WORKERS, MEMOIZED_LOOKUPS, PRESEARCH_START_FAILS, REPLAYED_LOOKUPS,
-};
+use crate::search::vector::VectorDistanceMetric;
 use crate::HelixDB;
 
 const SEEDS: u64 = 4;
@@ -147,16 +143,16 @@ async fn drain(publisher: &QueuePublisher, db: &HelixDB) {
     panic!("publication never drained");
 }
 
-/// Runs `rounds`, returning the vector rows after each.
+/// Runs `rounds`, returning the vector rows after each and the distance
+/// lookups its planners served from a memo.
 async fn run(
     name: &str,
     rounds: &[Round],
     metric: VectorDistanceMetric,
     planning: Planning,
     planning_budget: Option<NonZeroU64>,
-) -> Vec<Vec<(bytes::Bytes, bytes::Bytes)>> {
-    let config =
-        queued(IndexOperationQueueTuning::default()).with_wal_flush_interval_ms(NonZeroU64::MIN);
+) -> (Vec<Vec<(bytes::Bytes, bytes::Bytes)>>, u64) {
+    let config = queued(IndexOperationQueueTuning::default());
     let config = match planning_budget {
         Some(bytes) => config.with_search_index_backfill_limits(
             SearchIndexBackfillLimits::default().with_vector_build_cache_bytes(bytes),
@@ -196,33 +192,40 @@ async fn run(
                 .active_text_mutation(),
             planning.workers(),
         );
+        let seam = publisher.planning_cache().seam();
         match planning {
-            Planning::Alone | Planning::Racing(_) => drain(&publisher, &db).await,
-            Planning::Replaying(_) => AWAIT_WORKERS.scope((), drain(&publisher, &db)).await,
+            Planning::Alone | Planning::Racing(_) => {}
+            Planning::Replaying(_) => seam.search().set_await_workers(true),
             Planning::Flaky(_) => {
-                PRESEARCH_START_FAILS
-                    .scope(
-                        Cell::new(false),
-                        AWAIT_WORKERS.scope((), drain(&publisher, &db)),
-                    )
-                    .await;
+                seam.alternate_presearch_starts();
+                seam.search().set_await_workers(true);
             }
         }
+        drain(&publisher, &db).await;
         rows.push(unpartitioned_vector_rows(&db).await);
     }
+    let [served, _] = db
+        .index_queue_publisher()
+        .expect("the writer runs a publisher")
+        .planning_cache()
+        .seam()
+        .search()
+        .replayed_lookups();
     db.close().await.unwrap();
-    rows
+    (rows, served)
 }
 
 async fn assert_identical(
+    seeds: std::ops::Range<u64>,
     metric: VectorDistanceMetric,
     label: &str,
     plannings: &[Planning],
     planning_budget: Option<NonZeroU64>,
-) {
-    for seed in 0..SEEDS {
+) -> u64 {
+    let mut served = 0;
+    for seed in seeds {
         let rounds = script(seed.wrapping_mul(0x9E37) ^ 0x5EED);
-        let alone = run(
+        let (alone, _) = run(
             &format!("{label}-alone-{seed}"),
             &rounds,
             metric,
@@ -233,7 +236,8 @@ async fn assert_identical(
         assert!(alone.iter().any(|rows| !rows.is_empty()));
         for &planning in plannings {
             let name = format!("{label}-{planning:?}-{seed}");
-            let beside = run(&name, &rounds, metric, planning, planning_budget).await;
+            let (beside, replayed) = run(&name, &rounds, metric, planning, planning_budget).await;
+            served += replayed;
             for (round, (expected, actual)) in alone.iter().zip(&beside).enumerate() {
                 assert!(
                     expected == actual,
@@ -242,41 +246,77 @@ async fn assert_identical(
             }
         }
     }
+    served
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn euclidean_graphs_are_identical_with_and_without_workers() {
-    let replayed = MEMOIZED_LOOKUPS.load(Ordering::Relaxed);
-    assert_identical(VectorDistanceMetric::Euclidean, "euclidean", &ALL, None).await;
-    assert!(
-        MEMOIZED_LOOKUPS.load(Ordering::Relaxed) > replayed,
-        "no planner replayed a distance"
-    );
+    let replayed = assert_identical(
+        0..SEEDS,
+        VectorDistanceMetric::Euclidean,
+        "euclidean",
+        &ALL,
+        None,
+    )
+    .await;
+    assert!(replayed > 0, "no planner replayed a distance");
+}
+
+// The longest comparisons are split by seed or budget, so they run in parallel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cosine_graphs_are_identical_with_and_without_workers_for_the_first_seeds() {
+    assert_identical(
+        0..SEEDS / 2,
+        VectorDistanceMetric::Cosine,
+        "cosine",
+        &ALL,
+        None,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cosine_graphs_are_identical_with_and_without_workers() {
-    assert_identical(VectorDistanceMetric::Cosine, "cosine", &ALL, None).await;
+async fn cosine_graphs_are_identical_with_and_without_workers_for_the_last_seeds() {
+    assert_identical(
+        SEEDS / 2..SEEDS,
+        VectorDistanceMetric::Cosine,
+        "cosine",
+        &ALL,
+        None,
+    )
+    .await;
+}
+
+async fn assert_identical_while_evicting(budget_kib: u64) {
+    assert_identical(
+        0..SEEDS,
+        VectorDistanceMetric::Euclidean,
+        &format!("evicting-{budget_kib}"),
+        &[Planning::Replaying(2), Planning::Flaky(2)],
+        Some(NonZeroU64::new(budget_kib * 1024).unwrap()),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn graphs_are_identical_when_planning_evicts_between_entities() {
-    for kib in [16, 64, 256] {
-        let budget = NonZeroU64::new(kib * 1024).unwrap();
-        assert_identical(
-            VectorDistanceMetric::Euclidean,
-            &format!("evicting-{kib}"),
-            &[Planning::Replaying(2), Planning::Flaky(2)],
-            Some(budget),
-        )
-        .await;
-    }
+async fn graphs_are_identical_when_planning_evicts_between_entities_at_16_kib() {
+    assert_identical_while_evicting(16).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graphs_are_identical_when_planning_evicts_between_entities_at_64_kib() {
+    assert_identical_while_evicting(64).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graphs_are_identical_when_planning_evicts_between_entities_at_256_kib() {
+    assert_identical_while_evicting(256).await;
 }
 
 #[tokio::test]
 async fn a_single_threaded_runtime_runs_workers_too() {
     let rounds = script(7);
-    let alone = run(
+    let (alone, _) = run(
         "current-thread-alone",
         &rounds,
         VectorDistanceMetric::Euclidean,
@@ -284,7 +324,7 @@ async fn a_single_threaded_runtime_runs_workers_too() {
         None,
     )
     .await;
-    let beside = run(
+    let (beside, _) = run(
         "current-thread-beside",
         &rounds,
         VectorDistanceMetric::Euclidean,
@@ -312,8 +352,7 @@ async fn a_single_threaded_runtime_runs_workers_too() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lone_insert_replays_every_distance_its_beams_look_up() {
     const DIMENSION: usize = 32;
-    let config =
-        queued(IndexOperationQueueTuning::default()).with_wal_flush_interval_ms(NonZeroU64::MIN);
+    let config = queued(IndexOperationQueueTuning::default());
     let db = open("presearch-lone-insert", Arc::new(InMemory::new()), config).await;
     let definition = VectorIndexDefinition::new_node(
         "Doc",
@@ -355,12 +394,13 @@ async fn a_lone_insert_replays_every_distance_its_beams_look_up() {
     for _ in 0..48 {
         add(&db, embedding(), "doc", None).await;
         let lone = publisher(NonZeroUsize::new(1));
-        let [served, missed] = REPLAYED_LOOKUPS
-            .scope(Cell::new([0, 0]), async {
-                AWAIT_WORKERS.scope((), drain(&lone, &db)).await;
-                REPLAYED_LOOKUPS.with(Cell::get)
-            })
-            .await;
+        let seam = lone.planning_cache().seam().search();
+        let before = seam.replayed_lookups();
+        seam.set_await_workers(true);
+        drain(&lone, &db).await;
+        seam.set_await_workers(false);
+        let after = seam.replayed_lookups();
+        let [served, missed] = [after[0] - before[0], after[1] - before[1]];
         assert!(served > 0, "the insert replayed its worker's memo");
         assert_eq!(
             missed, 0,

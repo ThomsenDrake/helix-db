@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use helix_ast::query::{QueryRequest, SearchConsistency};
 use helix_ast::{batch, traversal, value::PropertyInput};
+use helix_db_testkit::gated_wal::GatedWalStore;
 use slatedb::config::{MergeOptions, WriteOptions};
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
@@ -17,7 +18,7 @@ use super::publication::PublicationOutcome;
 use super::publication_tests::batch_limits;
 use super::tests::{
     conflict_next_commit, install_vector_and_text, open, publisher_with_limits, queue, queued,
-    target,
+    target, DEFAULT_WAL_FLUSH_MS,
 };
 use super::QueueTarget;
 use crate::config::{
@@ -33,7 +34,6 @@ use crate::index_lifecycle::{
     IndexElementKind, IndexEntityId, IndexGenerationId, IndexId, ValidatedDynamicIndexDefinition,
 };
 use crate::merge_operator::{HelixMergeOperator, QueueMerges};
-use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
 use crate::search::vector::VectorDistanceMetric;
 
 #[tokio::test]
@@ -598,11 +598,12 @@ async fn publication_continues_from_its_last_commit_and_rereads_after_an_error()
 
 #[tokio::test]
 async fn publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_uncertain_commit() {
-    let gate = Arc::new(GatedWalStore::new());
+    let gate = Arc::new(GatedWalStore::default());
     let db = open(
         "queue-retained-uncommitted",
         Arc::clone(&gate) as Arc<dyn ObjectStore>,
-        queued(IndexOperationQueueTuning::default()),
+        queued(IndexOperationQueueTuning::default())
+            .with_wal_flush_interval_ms(DEFAULT_WAL_FLUSH_MS),
     )
     .await;
     db.install_index_for_tests(
@@ -686,7 +687,10 @@ async fn publication_keeps_its_queue_after_a_conflict_and_rereads_after_an_uncer
     // keeps no queue.
     update(&db, entity, [1.0, 1.0], "third move").await;
     update(&db, entity, [2.0, 2.0], "fourth move").await;
-    gate.uploads.send_replace(WalUploads::Failing);
+    // A migration's own upload, failing first, would close the writer before
+    // the publication commits.
+    db.wait_for_background_migrations().await;
+    gate.fail();
     assert_eq!(
         narrow.publish_once(target).await.unwrap(),
         PublicationOutcome::Retry

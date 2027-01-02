@@ -49,11 +49,34 @@ where
             F::range_cardinality(stats, key),
             storage,
         ),
+        family::AccessSourceParts::OrderedRange {
+            key,
+            iteration,
+            scope,
+        } => {
+            let is_label_scope = matches!(
+                F::source_parts(scope),
+                family::AccessSourceParts::LabelScan { .. }
+            );
+            let scope_contract = access_contract::<F>(scope, storage, stats);
+            leaf::ordered_range_contract(
+                element,
+                key,
+                iteration,
+                is_label_scope,
+                scope_contract,
+                F::label_cardinality(stats, &key.label),
+                storage,
+            )
+        }
         family::AccessSourceParts::VectorSearch { k } => {
             leaf::search_contract(element, physical::PhysicalAccess::VectorSearch, k, storage)
         }
         family::AccessSourceParts::TextSearch { k } => {
             leaf::search_contract(element, physical::PhysicalAccess::TextSearch, k, storage)
+        }
+        family::AccessSourceParts::HybridSearch { plan } => {
+            leaf::hybrid_search_contract(element, plan, storage)
         }
         family::AccessSourceParts::Intersect(plans) => set_contract::<F>(
             element,

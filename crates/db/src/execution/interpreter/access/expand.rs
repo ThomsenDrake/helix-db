@@ -303,6 +303,12 @@ impl<'db> ExecutionContext<'db> {
             for (row, ids) in window.iter().zip(parents) {
                 for id in ids? {
                     self.check_execution_deadline()?;
+                    if expanded
+                        .len()
+                        .is_multiple_of(crate::cooperate::ITEMS_PER_UNIT)
+                    {
+                        tokio::task::consume_budget().await;
+                    }
                     let mut next = row.clone();
                     next.set_current(match plan.output {
                         ir::ExpandOutput::Nodes => ElementRef::Node(id),
@@ -900,23 +906,12 @@ fn edge_endpoint_ids(
     match direction {
         ir::ExpandDirection::Out => vec![to],
         ir::ExpandDirection::In => vec![from],
-        ir::ExpandDirection::Both => {
-            let previous_node =
-                row.path
-                    .elements()
-                    .iter()
-                    .rev()
-                    .find_map(|element| match element {
-                        ElementRef::Node(id) => Some(*id),
-                        ElementRef::Edge(_) => None,
-                    });
-            match previous_node {
-                Some(previous) if previous == from => vec![to],
-                Some(previous) if previous == to => vec![from],
-                _ if from == to => vec![from],
-                _ => vec![from, to],
-            }
-        }
+        ir::ExpandDirection::Both => match row.last_node() {
+            Some(previous) if previous == from => vec![to],
+            Some(previous) if previous == to => vec![from],
+            _ if from == to => vec![from],
+            _ => vec![from, to],
+        },
     }
 }
 

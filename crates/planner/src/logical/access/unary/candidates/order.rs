@@ -16,7 +16,7 @@ pub(in crate::logical::access::unary) fn order_has_order_elision_candidate(
 pub(in crate::logical::access::unary) fn order_has_range_direction_candidate(
     order: &AccessOrder,
 ) -> bool {
-    let [required] = order.ordering().as_ref() else {
+    let Some(required) = order.ordering().lead_with_ascending_id_ties() else {
         return false;
     };
     access_range_direction_candidate(order.access(), required)
@@ -36,27 +36,37 @@ fn access_range_direction_candidate(access: &AccessPath, required: &ir::OrderKey
 }
 
 fn access_order_satisfaction_candidate(access: &AccessPath, ordering: &ir::OrderKeys) -> bool {
-    let [required] = ordering.as_ref() else {
+    let Some(required) = ordering.lead_with_ascending_id_ties() else {
         return false;
     };
     fn node_candidate(source: &ir::NodeAccessPlan, required: &ir::OrderKey) -> bool {
         match source {
-            ir::NodeAccessPlan::RangeIndex { key, .. } => range_satisfies_order(key, required),
-            ir::NodeAccessPlan::Intersect(children) if source.is_secondary_set_eligible() => {
-                children
-                    .iter()
-                    .any(|child| node_candidate(child.as_ref(), required))
+            ir::NodeAccessPlan::RangeIndex { key, .. }
+            | ir::NodeAccessPlan::OrderedRange { key, .. } => range_satisfies_order(key, required),
+            ir::NodeAccessPlan::LabelScan { .. } => true,
+            source
+                if source.is_secondary_set_eligible()
+                    && !matches!(source, ir::NodeAccessPlan::Empty) =>
+            {
+                ir::NodeAccessSourcePlan::from_unfiltered(source.clone())
+                    .common_label()
+                    .is_some()
             }
             _ => false,
         }
     }
     fn edge_candidate(source: &ir::EdgeAccessPlan, required: &ir::OrderKey) -> bool {
         match source {
-            ir::EdgeAccessPlan::RangeIndex { key, .. } => range_satisfies_order(key, required),
-            ir::EdgeAccessPlan::Intersect(children) if source.is_secondary_set_eligible() => {
-                children
-                    .iter()
-                    .any(|child| edge_candidate(child.as_ref(), required))
+            ir::EdgeAccessPlan::RangeIndex { key, .. }
+            | ir::EdgeAccessPlan::OrderedRange { key, .. } => range_satisfies_order(key, required),
+            ir::EdgeAccessPlan::LabelScan { .. } => true,
+            source
+                if source.is_secondary_set_eligible()
+                    && !matches!(source, ir::EdgeAccessPlan::Empty) =>
+            {
+                ir::EdgeAccessSourcePlan::from_unfiltered(source.clone())
+                    .common_label()
+                    .is_some()
             }
             _ => false,
         }

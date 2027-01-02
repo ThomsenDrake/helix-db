@@ -57,6 +57,8 @@ use crate::encoding::v2::keys::scope::DataScope;
 use crate::encoding::v2::keys::{DataKey, DataKeyKind, ManagedIndexKey, RecordKind, ScopedKey};
 use crate::encoding::v2::values::indexes::operation_queue::QueueFamily;
 use crate::encoding::v2::values::indexes::vector::decode_layer0_neighbors;
+use crate::encoding::v2::values::indexes::vector::entry_candidate::decode_entry_candidate_layer;
+use crate::encoding::v2::values::indexes::vector::metadata::decode_metadata;
 use crate::encoding::v2::values::indexes::vector::neighbors::decode_upper_neighbors;
 use crate::encoding::v2::values::property::encode_index_partition_value;
 use crate::encoding::v2::values::property::property_value::PropertyValue as StoredValue;
@@ -64,7 +66,7 @@ use crate::encoding::v2::values::{decode_partition_mapping, decode_statistics_en
 use crate::index_lifecycle::text::statistics::present_contribution;
 use crate::index_lifecycle::work::{TextPartition, TextStatisticsContribution};
 use crate::index_lifecycle::{ActiveIndexHandle, VectorPhysicalLayout};
-use crate::HelixDB;
+use crate::{HelixDB, HelixDbError};
 
 const TENANTS: [&str; 4] = ["ta", "tb", "tc", "td"];
 const VOCABULARY: [&str; 8] = [
@@ -84,11 +86,7 @@ pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        mixed ^ (mixed >> 31)
+        crate::search::vector::test_support::splitmix64(&mut self.0)
     }
 
     pub(super) fn below(&mut self, bound: usize) -> usize {
@@ -163,6 +161,7 @@ struct Counters {
     ops: [AtomicU64; OPS.len()],
     chains: [AtomicU64; 6],
     write_conflicts: AtomicU64,
+    write_stale_indexes: AtomicU64,
     write_backpressure: AtomicU64,
     strong_vector_checks: AtomicU64,
     strong_text_checks: AtomicU64,
@@ -314,8 +313,9 @@ pub(super) fn env_or(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// Executes `request` as a client would: conflicts and index backpressure
-/// retry; anything else fails the soak.
+/// Executes `request` as a client would: conflicts, index backpressure, and
+/// writes that lost their commit to an index drop retry; anything else fails
+/// the soak.
 async fn execute(
     db: &HelixDB,
     counters: &Counters,
@@ -326,6 +326,11 @@ async fn execute(
             Ok(result) => return result,
             Err(error) if error.is_transaction_conflict() => {
                 counters.write_conflicts.fetch_add(1, Ordering::Relaxed);
+            }
+            // A commit conflict whose cause was a drop of an index the write
+            // maintains. Nothing committed, and a retry reads the new catalog.
+            Err(HelixDbError::StaleIndexGeneration { .. }) => {
+                counters.write_stale_indexes.fetch_add(1, Ordering::Relaxed);
             }
             Err(error) if error.is_index_backpressure() => {
                 counters.write_backpressure.fetch_add(1, Ordering::Relaxed);
@@ -1329,7 +1334,7 @@ impl Namespace {
         };
         match vector_key {
             VectorKey::IndexMetadata(_) => {
-                let metadata = crate::search::vector::decode_metadata(value).unwrap();
+                let metadata = decode_metadata(value).unwrap();
                 self.count = Some(metadata.count);
                 self.entry_point = metadata.entry_point;
                 self.max_layer = Some(metadata.max_layer);
@@ -1378,10 +1383,8 @@ impl Namespace {
             }
             VectorKey::EntryCandidateNode(key) => {
                 self.candidates.insert(key.node_id());
-                self.layers.insert(
-                    key.node_id(),
-                    crate::search::vector::decode_entry_candidate_layer(value).unwrap(),
-                );
+                self.layers
+                    .insert(key.node_id(), decode_entry_candidate_layer(value).unwrap());
             }
             VectorKey::TxnGuard(_) => {}
             key @ (VectorKey::IndexPrefix(_)
@@ -2006,12 +2009,14 @@ async fn soak(seed: u64, phase: Duration) {
         .map(Counters::get)
         .collect::<Vec<_>>();
     println!(
-        "{context}: ops {ops:?} chains {chains:?} write conflicts {} write 429s {} \
+        "{context}: ops {ops:?} chains {chains:?} write conflicts {} \
+         write stale indexes {} write 429s {} \
          strong vector checks {} strong text checks {} eventual checks {} read 429s {} \
          graph checks {} \
          L0 compactions {} ({} while pending) last-run compactions {} ({} while pending) \
          builds {:?} publication {totals:?}",
         Counters::get(&counters.write_conflicts),
+        Counters::get(&counters.write_stale_indexes),
         Counters::get(&counters.write_backpressure),
         Counters::get(&counters.strong_vector_checks),
         Counters::get(&counters.strong_text_checks),

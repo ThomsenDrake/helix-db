@@ -63,6 +63,19 @@ pub enum ExecEdgeAccessPlan {
         #[serde(default)]
         iteration: ir::RangeScanIteration,
     },
+    /// Rows of `scope` ordered by a range index, including rows missing the
+    /// indexed property in full `ORDER BY` total order.
+    OrderedRange {
+        /// Index metadata.
+        index: catalog::EdgeRangeIndexMeta,
+        /// Indexed property key and direction.
+        key: catalog::ScopedPropertyDirectionKey,
+        /// Traversal within the physical lane.
+        #[serde(default)]
+        iteration: ir::RangeScanIteration,
+        /// Label-scoped rows ordered by the index.
+        scope: ExecEdgeOrderedRangeScope,
+    },
     /// V2-aware secondary-ID set evaluated before row materialization.
     SecondarySet {
         /// Logical secondary-index set contract.
@@ -90,6 +103,12 @@ pub enum ExecEdgeAccessPlan {
         /// Result count.
         k: ir::SearchLimitPlan,
     },
+    /// Edge reciprocal rank fusion of one vector and one text search,
+    /// ordered `$rrf_score` descending, `$id` ascending.
+    HybridSearch {
+        /// Validated hybrid search plan.
+        plan: Box<ir::HybridSearchPlan>,
+    },
     /// The rows of `scope` that `residual` accepts, in ascending ID order,
     /// as `ScanThenFilter` over the scope returns them. The database reads
     /// substring-index candidates for `query` when that costs less than
@@ -102,6 +121,29 @@ pub enum ExecEdgeAccessPlan {
         /// Predicate every returned row satisfies.
         residual: ir::PredicatePlan,
     },
+}
+
+/// Rows an ordered range scan over an edge label draws from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecEdgeOrderedRangeScope {
+    /// Every edge with the label.
+    Label(ir::NonEmptyString),
+    /// A secondary-index set on the label.
+    Set(ExecEdgeSecondarySetPlan),
+}
+
+impl ExecEdgeOrderedRangeScope {
+    /// Build the executable scope for an ordered range scan.
+    pub(crate) fn of(scope: &ir::EdgeAccessPlan) -> Self {
+        match scope {
+            ir::EdgeAccessPlan::LabelScan { label } => Self::Label(label.clone()),
+            scope => Self::Set(
+                exec::edge_secondary_set(scope)
+                    .expect("an ordered range scope is a label scan or an index-only set"),
+            ),
+        }
+    }
 }
 
 /// Rows a edge substring filter draws its candidates from.
@@ -287,6 +329,21 @@ pub struct ExecEdgeSecondaryRangePlan {
     pub iteration: ir::RangeScanIteration,
 }
 
+impl ExecEdgeSecondaryRangePlan {
+    /// How an ordered intersection driven by `driver` reads this range as
+    /// one of its filters; see [`super::ExecNodeSecondaryRangePlan::read_as_filter`].
+    pub fn read_as_filter(&self, driver: &Self, limited: bool) -> super::RangeFilterRead {
+        if self.key.label != driver.key.label {
+            return super::RangeFilterRead::Set;
+        }
+        match (limited, self.range.width() >= driver.range.width()) {
+            (false, _) => super::RangeFilterRead::Raced,
+            (true, true) => super::RangeFilterRead::PerDriverRow,
+            (true, false) => super::RangeFilterRead::Set,
+        }
+    }
+}
+
 /// V2-aware edge secondary-ID set.
 ///
 /// The database resolves physical index ownership and generation from the
@@ -352,6 +409,9 @@ pub enum ExecEdgeSecondarySetPlan {
         rest: ir::AtLeast<ExecEdgeSecondarySetPlan, 1>,
     },
     /// Range-ordered intersection with post-filter limit semantics.
+    ///
+    /// Each range filter is read as [`ExecEdgeSecondaryRangePlan::read_as_filter`]
+    /// says; the other filters are resolved before the scan.
     OrderedIntersect {
         /// Range scan that defines result order.
         driver: ExecEdgeSecondaryRangePlan,

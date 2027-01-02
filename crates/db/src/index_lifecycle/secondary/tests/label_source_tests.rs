@@ -50,17 +50,24 @@ async fn drive_build(
     panic!("the build did not end")
 }
 
-/// Puts `count` rows of `filler` before `ids` of `User`, every row below
-/// `count` that `ids` does not name being `Other`.
+/// Puts `count` rows in one commit, those `users` picks of `User` and every
+/// other row below `count` of `Other`.
 async fn seed(db: &Db, count: u64, users: impl Fn(u64) -> bool) -> BTreeMap<u64, Vec<Property>> {
-    let scope = DataScope::LegacyUnscoped;
-    let mut sources = BTreeMap::new();
-    for id in 0..count {
-        let label = if users(id) { "User" } else { "Other" };
-        let properties = labelled(label, &format!("{id}@example.com"));
-        put_source(db, scope, IndexElementKind::Node, id, &properties).await;
-        sources.insert(id, properties);
-    }
+    let sources: BTreeMap<u64, Vec<Property>> = (0..count)
+        .map(|id| {
+            let label = if users(id) { "User" } else { "Other" };
+            (id, labelled(label, &format!("{id}@example.com")))
+        })
+        .collect();
+    testing::put_source_rows(
+        db,
+        DataScope::LegacyUnscoped,
+        IndexElementKind::Node,
+        sources
+            .iter()
+            .map(|(id, properties)| (*id, properties.as_slice())),
+    )
+    .await;
     sources
 }
 
@@ -617,7 +624,7 @@ async fn writes_racing_the_scan_converge() {
 /// steps alike, and converges on the rows that survived.
 #[tokio::test]
 async fn a_lost_wal_tail_resumes_at_the_durable_cursor() {
-    use crate::search::vector::gated_wal::{GatedWalStore, WalUploads};
+    use helix_db_testkit::gated_wal::GatedWalStore;
 
     let scope = DataScope::LegacyUnscoped;
     let node = IndexElementKind::Node;
@@ -631,7 +638,7 @@ async fn a_lost_wal_tail_resumes_at_the_durable_cursor() {
             .with_merge_operator(Arc::new(crate::merge_operator::HelixMergeOperator::new()))
             .build()
         };
-        let store = Arc::new(GatedWalStore::new());
+        let store = Arc::new(GatedWalStore::default());
         let db = open(&store).await.expect("lost-tail database opens");
         bootstrap_writer(&db)
             .await
@@ -654,7 +661,7 @@ async fn a_lost_wal_tail_resumes_at_the_durable_cursor() {
             .await
             .expect("operation is readable");
 
-        store.uploads.send_replace(WalUploads::Held);
+        store.hold();
         // Id 3, which the durable steps read, leaves the label; id 590, a row
         // of another label they have not reached, joins it. Neither upload
         // lands.

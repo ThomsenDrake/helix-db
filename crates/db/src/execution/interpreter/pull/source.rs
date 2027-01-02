@@ -74,6 +74,8 @@ enum State {
     Rows(Items),
     /// Verified rows of a substring filter.
     Substring(Box<access::SubstringRows>),
+    /// Verified rows of an ordered range scan including missing-property rows.
+    OrderedRange(Box<access::OrderedRangeRows>),
     Done,
 }
 
@@ -342,7 +344,7 @@ impl<'a> Source<'a> {
                     &driver.key,
                     &driver.range,
                     driver.iteration,
-                    Vec::new(),
+                    access::OrderedFilters::default(),
                 )
                 .await
             }
@@ -355,15 +357,20 @@ impl<'a> Source<'a> {
                     &driver.key,
                     &driver.range,
                     driver.iteration,
-                    Vec::new(),
+                    access::OrderedFilters::default(),
                 )
                 .await
             }
             Plan::Access(A::Node(N::SecondarySet {
                 set: exec::ExecNodeSecondarySetPlan::OrderedIntersect { driver, filters },
             })) => {
-                let allowed = ctx
-                    .node_secondary_filter_intersection(filters, access::PARALLEL_INDEX_READS)
+                let filters = ctx
+                    .node_ordered_filters(
+                        driver,
+                        filters,
+                        matches!(self.remaining, Demand::Take(_)),
+                        access::PARALLEL_INDEX_READS,
+                    )
                     .await?;
                 self.open_range(
                     ctx,
@@ -371,15 +378,20 @@ impl<'a> Source<'a> {
                     &driver.key,
                     &driver.range,
                     driver.iteration,
-                    vec![allowed],
+                    filters,
                 )
                 .await
             }
             Plan::Access(A::Edge(E::SecondarySet {
                 set: exec::ExecEdgeSecondarySetPlan::OrderedIntersect { driver, filters },
             })) => {
-                let allowed = ctx
-                    .edge_secondary_filter_intersection(filters, access::PARALLEL_INDEX_READS)
+                let filters = ctx
+                    .edge_ordered_filters(
+                        driver,
+                        filters,
+                        matches!(self.remaining, Demand::Take(_)),
+                        access::PARALLEL_INDEX_READS,
+                    )
                     .await?;
                 self.open_range(
                     ctx,
@@ -387,7 +399,7 @@ impl<'a> Source<'a> {
                     &driver.key,
                     &driver.range,
                     driver.iteration,
-                    vec![allowed],
+                    filters,
                 )
                 .await
             }
@@ -396,11 +408,28 @@ impl<'a> Source<'a> {
                     Box::pin(ctx.open_substring_rows(plan)).await?,
                 )))
             }
+            Plan::Access(
+                plan @ (A::Node(N::OrderedRange { .. }) | A::Edge(E::OrderedRange { .. })),
+            ) => {
+                let demand = match self.remaining {
+                    Demand::Take(remaining) => Some(remaining.get()),
+                    Demand::All | Demand::Done => None,
+                };
+                Ok(State::OrderedRange(Box::new(
+                    Box::pin(ctx.open_ordered_range_rows(plan, demand)).await?,
+                )))
+            }
             Plan::Access(A::Node(
-                N::SecondarySet { .. } | N::VectorSearch { .. } | N::TextSearch { .. },
+                N::SecondarySet { .. }
+                | N::VectorSearch { .. }
+                | N::TextSearch { .. }
+                | N::HybridSearch { .. },
             ))
             | Plan::Access(A::Edge(
-                E::SecondarySet { .. } | E::VectorSearch { .. } | E::TextSearch { .. },
+                E::SecondarySet { .. }
+                | E::VectorSearch { .. }
+                | E::TextSearch { .. }
+                | E::HybridSearch { .. },
             )) => {
                 let Plan::Access(plan) = self.plan else {
                     unreachable!()
@@ -423,8 +452,15 @@ impl<'a> Source<'a> {
                 iteration,
                 ..
             })) => {
-                self.open_range(ctx, K::NodeProperty, key, range, *iteration, Vec::new())
-                    .await
+                self.open_range(
+                    ctx,
+                    K::NodeProperty,
+                    key,
+                    range,
+                    *iteration,
+                    access::OrderedFilters::default(),
+                )
+                .await
             }
             Plan::Access(A::Edge(E::RangeIndex {
                 key,
@@ -432,8 +468,15 @@ impl<'a> Source<'a> {
                 iteration,
                 ..
             })) => {
-                self.open_range(ctx, K::EdgeEndpoints, key, range, *iteration, Vec::new())
-                    .await
+                self.open_range(
+                    ctx,
+                    K::EdgeEndpoints,
+                    key,
+                    range,
+                    *iteration,
+                    access::OrderedFilters::default(),
+                )
+                .await
             }
             Plan::Access(A::Limited(_)) => unreachable!("bounds resolved when source is activated"),
             Plan::Kv(exec::KvReadPlan::RangeScan {
@@ -473,8 +516,12 @@ impl<'a> Source<'a> {
         key: &helix_planner::catalog::ScopedPropertyDirectionKey,
         range: &ir::IndexRange,
         iteration: ir::RangeScanIteration,
-        membership: Vec<crate::query_resources::bitmap::Bitmap>,
+        filters: access::OrderedFilters,
     ) -> Result<State> {
+        let access::OrderedFilters {
+            membership,
+            residual,
+        } = filters;
         if membership.iter().any(|ids| ids.is_empty()) {
             return Ok(State::Done);
         }
@@ -495,6 +542,7 @@ impl<'a> Source<'a> {
                         .iter()
                         .map(|bitmap| &**bitmap)
                         .collect::<Vec<_>>(),
+                    &residual,
                     properties::PositiveUsize::new(limit.get()),
                 )
                 .await?;
@@ -502,7 +550,7 @@ impl<'a> Source<'a> {
         }
         Ok(State::Range {
             cursor: Box::new(
-                ctx.open_range_cursor(element, key, range, iteration)
+                ctx.open_range_cursor(element, key, range, iteration, &residual)
                     .await?
                     .with_membership(membership),
             ),
@@ -538,7 +586,11 @@ impl<'a> Source<'a> {
                 }
                 State::Done => return Ok(None),
                 State::Range { cursor, keyspace } => {
-                    let Some(id) = ctx.next_range_cursor(cursor).await? else {
+                    let demand = match self.remaining {
+                        Demand::Take(remaining) => Some(remaining),
+                        Demand::All | Demand::Done => None,
+                    };
+                    let Some(id) = ctx.next_range_cursor(cursor, demand).await? else {
                         self.state = State::Done;
                         continue;
                     };
@@ -551,6 +603,18 @@ impl<'a> Source<'a> {
                     return Ok(item);
                 }
                 State::Substring(rows) => {
+                    let demand = match self.remaining {
+                        Demand::Take(remaining) => Some(remaining.get()),
+                        Demand::All | Demand::Done => None,
+                    };
+                    let Some(row) = Box::pin(rows.next(ctx, demand)).await? else {
+                        self.state = State::Done;
+                        continue;
+                    };
+                    self.remaining.consume();
+                    return Ok(Some(ExecutionValue::Stream(vec![row])));
+                }
+                State::OrderedRange(rows) => {
                     let demand = match self.remaining {
                         Demand::Take(remaining) => Some(remaining.get()),
                         Demand::All | Demand::Done => None,
@@ -1248,14 +1312,18 @@ mod tests {
                                 &key,
                                 &ir::IndexRange::All,
                                 iteration,
-                                vec![
-                                    crate::query_resources::bitmap::Bitmap::retain_legacy(
-                                        ids.iter().copied().collect(),
-                                        None,
-                                    )
-                                    .unwrap(),
-                                    crate::query_resources::bitmap::Bitmap::empty(None).unwrap(),
-                                ],
+                                access::OrderedFilters {
+                                    membership: vec![
+                                        crate::query_resources::bitmap::Bitmap::retain_legacy(
+                                            ids.iter().copied().collect(),
+                                            None,
+                                        )
+                                        .unwrap(),
+                                        crate::query_resources::bitmap::Bitmap::empty(None)
+                                            .unwrap(),
+                                    ],
+                                    residual: Vec::new(),
+                                },
                             )
                             .await
                             .unwrap();
@@ -1269,16 +1337,21 @@ mod tests {
                                 crate::index_lifecycle::IndexElementKind::Edge
                             }
                         };
-                        let mut cursor =
-                            ctx.open_range_cursor(element, &key, &ir::IndexRange::All, iteration)
-                                .await
-                                .unwrap()
-                                .with_membership(vec![
-                                    crate::query_resources::bitmap::Bitmap::empty(None).unwrap(),
-                                ]);
+                        let mut cursor = ctx
+                            .open_range_cursor(element, &key, &ir::IndexRange::All, iteration, &[])
+                            .await
+                            .unwrap()
+                            .with_membership(vec![crate::query_resources::bitmap::Bitmap::empty(
+                                None,
+                            )
+                            .unwrap()]);
                         // Also cover direct cursor users and repeated polls of an exhausted cursor.
                         for _ in 0..2 {
-                            assert!(ctx.next_range_cursor(&mut cursor).await.unwrap().is_none());
+                            assert!(ctx
+                                .next_range_cursor(&mut cursor, None)
+                                .await
+                                .unwrap()
+                                .is_none());
                         }
                         assert_eq!(ctx.range_reads.entries.load(Ordering::Relaxed), 0);
                         assert_eq!(ctx.range_reads.reads.load(Ordering::Relaxed), 0);
@@ -1311,16 +1384,19 @@ mod tests {
                                 &key,
                                 &ir::IndexRange::All,
                                 ir::RangeScanIteration::Reverse,
-                                membership
-                                    .iter()
-                                    .cloned()
-                                    .map(|ids| {
-                                        crate::query_resources::bitmap::Bitmap::retain_legacy(
-                                            ids, None,
-                                        )
-                                        .unwrap()
-                                    })
-                                    .collect(),
+                                access::OrderedFilters {
+                                    membership: membership
+                                        .iter()
+                                        .cloned()
+                                        .map(|ids| {
+                                            crate::query_resources::bitmap::Bitmap::retain_legacy(
+                                                ids, None,
+                                            )
+                                            .unwrap()
+                                        })
+                                        .collect(),
+                                    residual: Vec::new(),
+                                },
                             )
                             .await
                             .unwrap();

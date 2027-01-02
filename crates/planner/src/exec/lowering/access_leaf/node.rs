@@ -25,6 +25,12 @@ pub(in crate::exec) enum SimpleNodeAccessLeaf<'a> {
         range: &'a ir::IndexRange,
         iteration: &'a ir::RangeScanIteration,
     },
+    OrderedRange {
+        index: &'a catalog::NodeRangeIndexMeta,
+        key: &'a catalog::ScopedPropertyDirectionKey,
+        iteration: &'a ir::RangeScanIteration,
+        scope: &'a ir::NodeAccessSourcePlan,
+    },
     VectorSearch {
         key: &'a catalog::NodeSearchIndexKey,
         index: &'a ir::SearchIndexPlan,
@@ -36,6 +42,9 @@ pub(in crate::exec) enum SimpleNodeAccessLeaf<'a> {
         index: &'a ir::SearchIndexPlan,
         query_text: &'a ir::TextQueryInputPlan,
         k: &'a ir::SearchLimitPlan,
+    },
+    HybridSearch {
+        plan: &'a ir::HybridSearchPlan,
     },
 }
 
@@ -63,6 +72,17 @@ impl<'a> TryFrom<&'a ir::NodeAccessPlan> for SimpleNodeAccessLeaf<'a> {
                 range,
                 iteration,
             }),
+            ir::NodeAccessPlan::OrderedRange {
+                index,
+                key,
+                iteration,
+                scope,
+            } => Ok(Self::OrderedRange {
+                index,
+                key,
+                iteration,
+                scope,
+            }),
             ir::NodeAccessPlan::VectorSearch {
                 key,
                 index,
@@ -85,6 +105,7 @@ impl<'a> TryFrom<&'a ir::NodeAccessPlan> for SimpleNodeAccessLeaf<'a> {
                 query_text,
                 k,
             }),
+            ir::NodeAccessPlan::HybridSearch { plan } => Ok(Self::HybridSearch { plan }),
             ir::NodeAccessPlan::PointIds { .. }
             | ir::NodeAccessPlan::Intersect(_)
             | ir::NodeAccessPlan::Union(_)
@@ -126,6 +147,17 @@ pub(in crate::exec) fn node_exec_access(plan: SimpleNodeAccessLeaf<'_>) -> ExecN
             key: key.clone(),
             range: range.clone(),
         },
+        SimpleNodeAccessLeaf::OrderedRange {
+            index,
+            key,
+            iteration,
+            scope,
+        } => ExecNodeAccessPlan::OrderedRange {
+            iteration: *iteration,
+            index: index.clone(),
+            key: key.clone(),
+            scope: crate::exec::ExecNodeOrderedRangeScope::of(scope.as_ref()),
+        },
         SimpleNodeAccessLeaf::VectorSearch {
             key,
             index,
@@ -147,6 +179,9 @@ pub(in crate::exec) fn node_exec_access(plan: SimpleNodeAccessLeaf<'_>) -> ExecN
             index: index.clone(),
             query_text: query_text.clone(),
             k: k.clone(),
+        },
+        SimpleNodeAccessLeaf::HybridSearch { plan } => ExecNodeAccessPlan::HybridSearch {
+            plan: Box::new(plan.clone()),
         },
     }
 }

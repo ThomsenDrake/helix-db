@@ -480,7 +480,7 @@ impl<'db> ExecutionContext<'db> {
     /// flight. A `$label` set reads at most `PARALLEL_INDEX_READS` label
     /// bitmaps at once and rejects every other node. Reads beyond one per set
     /// also draw on the request's shared budget (see
-    /// `access::SharedIndexReads`), so parallel steps cannot multiply them.
+    /// `shared_reads::SharedIndexReads`), so parallel steps cannot multiply them.
     ///
     /// A write transaction reads label rows without their dependency (see
     /// [`LabelDependency`]), and an `Evaluate` policy there reuses the label
@@ -869,7 +869,14 @@ fn expr_always_reads_element_record(expr: &Expr) -> bool {
 fn property_reads_element_record(property: &str) -> bool {
     !matches!(
         property,
-        "$id" | "$distance" | "$score" | "$match_count" | "$matches" | "$from" | "$to"
+        "$id"
+            | "$distance"
+            | "$score"
+            | "$rrf_score"
+            | "$match_count"
+            | "$matches"
+            | "$from"
+            | "$to"
     ) && !property.starts_with("$from.")
         && !property.starts_with("$to.")
 }

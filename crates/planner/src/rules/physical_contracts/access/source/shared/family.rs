@@ -24,11 +24,19 @@ pub(in crate::rules) enum AccessSourceParts<'a, Plan> {
         iteration: ir::RangeScanIteration,
         key: &'a catalog::ScopedPropertyDirectionKey,
     },
+    OrderedRange {
+        iteration: ir::RangeScanIteration,
+        key: &'a catalog::ScopedPropertyDirectionKey,
+        scope: &'a Plan,
+    },
     VectorSearch {
         k: &'a ir::SearchLimitPlan,
     },
     TextSearch {
         k: &'a ir::SearchLimitPlan,
+    },
+    HybridSearch {
+        plan: &'a ir::HybridSearchPlan,
     },
     Intersect(Vec<&'a Plan>),
     Union(Vec<&'a Plan>),

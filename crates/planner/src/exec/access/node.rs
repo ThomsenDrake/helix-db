@@ -150,6 +150,19 @@ pub enum ExecNodeAccessPlan {
         #[serde(default)]
         iteration: ir::RangeScanIteration,
     },
+    /// Rows of `scope` ordered by a range index, including rows missing the
+    /// indexed property in full `ORDER BY` total order.
+    OrderedRange {
+        /// Index metadata.
+        index: catalog::NodeRangeIndexMeta,
+        /// Indexed property key and direction.
+        key: catalog::ScopedPropertyDirectionKey,
+        /// Traversal within the physical lane.
+        #[serde(default)]
+        iteration: ir::RangeScanIteration,
+        /// Label-scoped rows ordered by the index.
+        scope: ExecNodeOrderedRangeScope,
+    },
     /// V2-aware secondary-ID set evaluated before row materialization.
     SecondarySet {
         /// Logical secondary-index set contract.
@@ -177,6 +190,12 @@ pub enum ExecNodeAccessPlan {
         /// Result count.
         k: ir::SearchLimitPlan,
     },
+    /// Node reciprocal rank fusion of one vector and one text search,
+    /// ordered `$rrf_score` descending, `$id` ascending.
+    HybridSearch {
+        /// Validated hybrid search plan.
+        plan: Box<ir::HybridSearchPlan>,
+    },
     /// The rows of `scope` that `residual` accepts, in ascending ID order,
     /// as `ScanThenFilter` over the scope returns them. The database reads
     /// substring-index candidates for `query` when that costs less than
@@ -189,6 +208,29 @@ pub enum ExecNodeAccessPlan {
         /// Predicate every returned row satisfies.
         residual: ir::PredicatePlan,
     },
+}
+
+/// Rows an ordered range scan over a node label draws from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecNodeOrderedRangeScope {
+    /// Every node with the label.
+    Label(ir::NonEmptyString),
+    /// A secondary-index set on the label.
+    Set(ExecNodeSecondarySetPlan),
+}
+
+impl ExecNodeOrderedRangeScope {
+    /// Build the executable scope for an ordered range scan.
+    pub(crate) fn of(scope: &ir::NodeAccessPlan) -> Self {
+        match scope {
+            ir::NodeAccessPlan::LabelScan { label } => Self::Label(label.clone()),
+            scope => Self::Set(
+                exec::node_secondary_set(scope)
+                    .expect("an ordered range scope is a label scan or an index-only set"),
+            ),
+        }
+    }
 }
 
 /// Rows a node substring filter draws its candidates from.
@@ -374,6 +416,70 @@ pub struct ExecNodeSecondaryRangePlan {
     pub iteration: ir::RangeScanIteration,
 }
 
+impl ExecNodeSecondaryRangePlan {
+    /// How an ordered intersection driven by `driver` reads this range as
+    /// one of its filters, `limited` when a limit bounds the driver scan.
+    ///
+    /// A range over another label is another set: a driver row's record
+    /// cannot answer it. On the driver's label:
+    ///
+    /// - Under a limit, a range no narrower than the driver, judged without
+    ///   statistics by [`ir::IndexRange::width`], is checked per driver row,
+    ///   so the limit bounds every read. A narrower one, as when an ordering
+    ///   picks the driver, likely holds fewer rows than the driver would
+    ///   scan, so it is read in full first.
+    /// - Without a limit, the range is raced: whichever of it and the driver
+    ///   is smaller bounds the records read. Neither a set (which reads the
+    ///   whole filter) nor a per-row check (which reads the whole driver)
+    ///   can promise that, since the width ranking may misjudge either and
+    ///   the order the query wrote its ranges in is gone.
+    ///
+    /// ```
+    /// use helix_ast::index::RangeIndexDirection;
+    /// use helix_planner::{catalog, exec, ir};
+    ///
+    /// let range = |label: &str, property: &str, range: ir::IndexRange| {
+    ///     exec::ExecNodeSecondaryRangePlan {
+    ///         index: catalog::NodeRangeIndexMeta::try_new(format!("{label}_{property}")).unwrap(),
+    ///         key: catalog::ScopedPropertyDirectionKey::try_new(
+    ///             label,
+    ///             property,
+    ///             RangeIndexDirection::Asc,
+    ///         )
+    ///         .unwrap(),
+    ///         range,
+    ///         iteration: ir::RangeScanIteration::Forward,
+    ///     }
+    /// };
+    /// let bound = |value: i64| {
+    ///     ir::IndexBound::Inclusive(ir::RangeIndexValue::literal(value.into()).unwrap())
+    /// };
+    /// let point = || {
+    ///     ir::IndexRange::Between(ir::IndexBetweenRange::new(bound(30), bound(30)).unwrap())
+    /// };
+    /// let driver = range("Post", "age", point());
+    /// let broad = range("Post", "createdAt", ir::IndexRange::Lower { lower: bound(0) });
+    /// let narrow = range("Post", "score", point());
+    /// let other_label = range("User", "createdAt", ir::IndexRange::All);
+    ///
+    /// assert_eq!(broad.read_as_filter(&driver, true), exec::RangeFilterRead::PerDriverRow);
+    /// assert_eq!(broad.read_as_filter(&driver, false), exec::RangeFilterRead::Raced);
+    /// assert_eq!(narrow.read_as_filter(&broad, true), exec::RangeFilterRead::Set);
+    /// assert_eq!(narrow.read_as_filter(&broad, false), exec::RangeFilterRead::Raced);
+    /// assert_eq!(other_label.read_as_filter(&driver, false), exec::RangeFilterRead::Set);
+    /// ```
+    pub fn read_as_filter(&self, driver: &Self, limited: bool) -> super::RangeFilterRead {
+        if self.key.label != driver.key.label {
+            return super::RangeFilterRead::Set;
+        }
+        match (limited, self.range.width() >= driver.range.width()) {
+            (false, _) => super::RangeFilterRead::Raced,
+            (true, true) => super::RangeFilterRead::PerDriverRow,
+            (true, false) => super::RangeFilterRead::Set,
+        }
+    }
+}
+
 /// V2-aware node secondary-ID set.
 ///
 /// Raw physical keys, index IDs, generations, and tenant scope are deliberately
@@ -441,6 +547,9 @@ pub enum ExecNodeSecondarySetPlan {
     },
     /// Range-ordered intersection. Filters are fully applied before a limit may
     /// consume the ordered result.
+    ///
+    /// Each range filter is read as [`ExecNodeSecondaryRangePlan::read_as_filter`]
+    /// says; the other filters are resolved before the scan.
     OrderedIntersect {
         /// Range scan that defines result order.
         driver: ExecNodeSecondaryRangePlan,

@@ -18,6 +18,7 @@ pub(in crate::exec) fn node_access_hard_upper_bound(plan: &ir::NodeAccessPlan) -
         ir::NodeAccessPlan::VectorSearch { k, .. } | ir::NodeAccessPlan::TextSearch { k, .. } => {
             search_limit_hard_upper_bound(k)
         }
+        ir::NodeAccessPlan::HybridSearch { plan } => plan.hard_upper_bound(),
         ir::NodeAccessPlan::Intersect(plans) => plans
             .iter()
             .filter_map(|plan| node_access_hard_upper_bound(plan))
@@ -27,6 +28,7 @@ pub(in crate::exec) fn node_access_hard_upper_bound(plan: &ir::NodeAccessPlan) -
         }),
         ir::NodeAccessPlan::ScanThenFilter { source, .. } => node_access_hard_upper_bound(source),
         ir::NodeAccessPlan::SubstringFilter(filter) => node_access_hard_upper_bound(filter.scope()),
+        ir::NodeAccessPlan::OrderedRange { scope, .. } => node_access_hard_upper_bound(scope),
         ir::NodeAccessPlan::BranchResidualUnion(branches) => {
             branches.as_ref().iter().try_fold(0usize, |sum, branch| {
                 node_access_hard_upper_bound(branch.source()).map(|upper| sum.saturating_add(upper))
@@ -57,6 +59,7 @@ pub(in crate::exec) fn edge_access_hard_upper_bound(plan: &ir::EdgeAccessPlan) -
         ir::EdgeAccessPlan::VectorSearch { k, .. } | ir::EdgeAccessPlan::TextSearch { k, .. } => {
             search_limit_hard_upper_bound(k)
         }
+        ir::EdgeAccessPlan::HybridSearch { plan } => plan.hard_upper_bound(),
         ir::EdgeAccessPlan::Intersect(plans) => plans
             .iter()
             .filter_map(|plan| edge_access_hard_upper_bound(plan))
@@ -66,6 +69,7 @@ pub(in crate::exec) fn edge_access_hard_upper_bound(plan: &ir::EdgeAccessPlan) -
         }),
         ir::EdgeAccessPlan::ScanThenFilter { source, .. } => edge_access_hard_upper_bound(source),
         ir::EdgeAccessPlan::SubstringFilter(filter) => edge_access_hard_upper_bound(filter.scope()),
+        ir::EdgeAccessPlan::OrderedRange { scope, .. } => edge_access_hard_upper_bound(scope),
         ir::EdgeAccessPlan::BranchResidualUnion(branches) => {
             branches.as_ref().iter().try_fold(0usize, |sum, branch| {
                 edge_access_hard_upper_bound(branch.source()).map(|upper| sum.saturating_add(upper))
@@ -77,46 +81,6 @@ pub(in crate::exec) fn edge_access_hard_upper_bound(plan: &ir::EdgeAccessPlan) -
         | ir::EdgeAccessPlan::LabelScan { .. }
         | ir::EdgeAccessPlan::EqualityIndex { .. }
         | ir::EdgeAccessPlan::RangeIndex { .. } => None,
-    }
-}
-
-pub(super) fn node_access_exact_cardinality(plan: &ir::NodeAccessPlan) -> Option<usize> {
-    match plan {
-        ir::NodeAccessPlan::Empty => Some(0),
-        ir::NodeAccessPlan::PointIds { ids } => Some(ids.as_ref().len()),
-        ir::NodeAccessPlan::FromParam { .. }
-        | ir::NodeAccessPlan::FromVar { .. }
-        | ir::NodeAccessPlan::AllScan
-        | ir::NodeAccessPlan::LabelScan { .. }
-        | ir::NodeAccessPlan::EqualityIndex { .. }
-        | ir::NodeAccessPlan::RangeIndex { .. }
-        | ir::NodeAccessPlan::VectorSearch { .. }
-        | ir::NodeAccessPlan::TextSearch { .. }
-        | ir::NodeAccessPlan::Intersect(_)
-        | ir::NodeAccessPlan::Union(_)
-        | ir::NodeAccessPlan::ScanThenFilter { .. }
-        | ir::NodeAccessPlan::SubstringFilter(_)
-        | ir::NodeAccessPlan::BranchResidualUnion(_) => None,
-    }
-}
-
-pub(super) fn edge_access_exact_cardinality(plan: &ir::EdgeAccessPlan) -> Option<usize> {
-    match plan {
-        ir::EdgeAccessPlan::Empty => Some(0),
-        ir::EdgeAccessPlan::PointIds { ids } => Some(ids.as_ref().len()),
-        ir::EdgeAccessPlan::FromParam { .. }
-        | ir::EdgeAccessPlan::FromVar { .. }
-        | ir::EdgeAccessPlan::AllScan
-        | ir::EdgeAccessPlan::LabelScan { .. }
-        | ir::EdgeAccessPlan::EqualityIndex { .. }
-        | ir::EdgeAccessPlan::RangeIndex { .. }
-        | ir::EdgeAccessPlan::VectorSearch { .. }
-        | ir::EdgeAccessPlan::TextSearch { .. }
-        | ir::EdgeAccessPlan::Intersect(_)
-        | ir::EdgeAccessPlan::Union(_)
-        | ir::EdgeAccessPlan::ScanThenFilter { .. }
-        | ir::EdgeAccessPlan::SubstringFilter(_)
-        | ir::EdgeAccessPlan::BranchResidualUnion(_) => None,
     }
 }
 
