@@ -47,7 +47,7 @@ Cargo discovers these targets:
 | `production_row_mode_contract` | `test` | `crates/db/tests/production_row_mode_contract.rs` | Launches process-isolated public queries with valid and invalid `HELIX_ROW_MODE_MAX_ROWS` values, covering production environment parsing, cached cap activation, exact overflow errors, and malformed-setting rejection without mutating a multithreaded test process's environment. |
 | `production_text_correctness_regressions` | `test` | `crates/db/tests/production_text_correctness_regressions.rs` | Requires `index-lifecycle-testing` and runs bounded text correctness regressions through the compiled library, observing durable state through the `migration_parity` diagnostics. |
 | `production_text_queue_contracts` | `test` | `crates/db/tests/production_text_queue_contracts.rs` | Requires `index-lifecycle-testing`. Holds publication with explicit scheduling to prove that restricted, termless, null-tenant, eventual, and write-local overlays return the latest committed state. Restarts with automatic scheduling to prove Active compaction merges live splits, retires all-stale pages, and discards pointers left by dropped or rebuilt generations. Sweeps batch input and operation budgets, and lowers them mid-build, to prove text builds activate or block with typed limits, that an input budget below one manifest root blocks partition scans and abort cleanup until it is restored, and pauses builds at every validation lane to prove damaged pages, roots, corpus, entity states, markers, pre-queue build deltas, and split objects block validation, still abort, and recover by retry once an object is restored; a root that counts every addressable page blocks manifest preparation with a typed limit. |
-| `production_substring_differential` | `test` | `crates/db/tests/production_substring_differential.rs` | Requires `index-lifecycle-testing`. Pairs a database with no substring index against one whose substring index is absent, Building, Aborting, Active, publisher-paused or Dropping, and runs the same fixed and generated (proptest) writes and reads on both through public requests, Cypher and public plans: `contains`, `starts_with`, `ends_with`, `matches` and grep (literal, regex, `(?i)`, parameters) under tenant/app equality prefilters, in write transactions, whole and windowed, and across plans made before writes and an index rebuild. Rows, order, `$match_count`, `$matches`, counts and error codes must match, and audits check rows against an independent model. |
+| `production_substring_differential` | `test` | `crates/db/tests/production_substring_differential.rs` | Requires `index-lifecycle-testing`. Pairs a database with no substring index against one whose substring index is Building, Aborting, Active, publisher-paused or Dropping, and runs the same fixed and generated (proptest) writes and reads on both through public requests, Cypher and public plans: `contains`, `starts_with`, `ends_with`, `matches` and grep (literal, regex, `(?i)`, parameters) under tenant/app equality prefilters, in write transactions, whole and windowed, and across plans made before writes and an index rebuild. Rows, order, `$match_count`, `$matches`, counts and error codes must match, and audits check rows against an independent model. |
 | `production_vector_planner` | `test` | `crates/db/tests/production_vector_planner.rs` | Exercises managed DDL, planner publication, node/edge mutation maintenance, reopen, a ranking that tells every active f32 metric apart, an end-to-end recall@10 check per metric (600 8D vectors, 30 queries, floor 0.95; the graph-quality gate is `serial_build_keeps_recall_under_a_narrow_beam` in the db unit tests), tenant-partition isolation, and exact magnitude rejection/rollback through public executable plans. Its closed lifecycle state machine adds brute-force search comparison, drop/recreate, query-planned status/retry/abort control over a typed blocked build and cleanup, runtime literal/expression tenant selection, fail-closed tenant-shape errors, and atomic partition moves/removals/reinsertions. |
 | `public_encoding_compatibility` | `test` | `crates/db/tests/public_encoding_compatibility.rs` | Imports the compiled library with default features and verifies retained root, V1, and V2 property codec paths plus the public text live-state encoder and decoder. |
 | `response_encoding` | `bench` | `crates/db/benches/response_encoding.rs` | Divan timing and allocation profile for 10,000-row results through the embedded `query_json` (transport bytes), `query` (`JsonValue`) and `execute` (unencoded) entry points over node-identity, projection and value-map shapes; seeding runs once outside measurement. |
@@ -69,13 +69,19 @@ Cargo discovers these targets:
 | `vector_memory_store` | `bench` | `crates/db/benches/vector_memory_store.rs` | Requires `bench-internals`. Measures resident vector-memory hydration from on-disk SSTs: retained heap against charged bytes, hydration time and allocations, and warm lookup latency. |
 | `write_path_mutations` | `bench` | `crates/db/benches/write_path_mutations.rs` | Measures graph mutation write paths. |
 
+`.github/workflows/rust-ci.yml` runs these targets in separate jobs. `DB unit
+tests` runs the library from its own archive. `DB integration tests` runs every
+example and, by name, each test target without required features, so a new db
+test target must be added there; the target-reference validator fails until it
+is.
+
 `cargo test -p db --all-targets` skips targets that require
 `index-lifecycle-testing`, `bench-internals`, or `production-scale`. The `DB
-feature-gated contracts` job in `.github/workflows/rust-ci.yml` runs
-each `index-lifecycle-testing` test target by name, plus the library's
-`lifecycle_testing_tests` modules, so a new feature-gated target must be added
-there. `bench-internals` exposes `db::bench_internals`, the internal fixtures
-the benches drive, and nothing else; `production-scale` exposes
+feature-gated contracts` job runs each `index-lifecycle-testing` test target by
+name, so a new feature-gated target must be added there, and the `Feature-gated
+unit tests` job runs the library's `lifecycle_testing_tests` modules.
+`bench-internals` exposes `db::bench_internals`, the internal fixtures the
+benches drive, and nothing else; `production-scale` exposes
 `db::production_scale` for the release soaks.
 
 The `queue_acceptance_verify` example is an existing-database acceptance

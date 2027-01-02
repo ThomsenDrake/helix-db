@@ -4058,9 +4058,14 @@ async fn public_query_boundary_covers_dynamic_text_search_inputs() {
         ))
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("must evaluate to an i64"),
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::InvalidSearchResultCountExpression,
         "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "planner error: text search result count must be positive integer"
     );
     let error = db
         .query(bound_search(
@@ -4069,9 +4074,14 @@ async fn public_query_boundary_covers_dynamic_text_search_inputs() {
         ))
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("non-positive value 0"),
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::InvalidSearchResultCount,
         "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "planner error: text search result count must be positive, got 0"
     );
     let error = db
         .query(
@@ -10770,9 +10780,14 @@ async fn public_query_boundary_rejects_invalid_dynamic_vector_search_inputs() {
         )
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("must evaluate to an i64"),
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::InvalidSearchResultCountExpression,
         "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "planner error: vector search result count must be positive integer"
     );
     let error = db
         .query(
@@ -10784,9 +10799,14 @@ async fn public_query_boundary_rejects_invalid_dynamic_vector_search_inputs() {
         )
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("non-positive value 0"),
+    assert_eq!(
+        error.error_code(),
+        helix_ast::error_code::QueryErrorCode::InvalidSearchResultCount,
         "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "planner error: vector search result count must be positive, got 0"
     );
     db.close().await.unwrap();
 }
